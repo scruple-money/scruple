@@ -588,6 +588,48 @@ impl<B: RxAllocBackend> MinerAllocState<B> {
     }
 }
 
+const MINE_BATCH: usize = 4;
+
+struct NonceBatch {
+    inputs: [[u8; BlockHeader::BYTE_LEN]; MINE_BATCH],
+}
+
+impl NonceBatch {
+    fn new(header: &BlockHeader) -> Self {
+        Self {
+            inputs: [header.to_bytes(); MINE_BATCH],
+        }
+    }
+
+    fn run(
+        &mut self,
+        vm: &RandomXVM,
+        first_nonce: u64,
+        step: u64,
+        target: &U256,
+    ) -> Result<Option<(u64, Hash32)>, PowError> {
+        let mut nonces = [0u64; MINE_BATCH];
+        for (i, input) in self.inputs.iter_mut().enumerate() {
+            nonces[i] = first_nonce.wrapping_add(step.wrapping_mul(i as u64));
+            input[BlockHeader::NONCE_OFFSET..BlockHeader::BYTE_LEN]
+                .copy_from_slice(&nonces[i].to_le_bytes());
+        }
+        let refs: [&[u8]; MINE_BATCH] = std::array::from_fn(|i| self.inputs[i].as_slice());
+        let outs = vm
+            .calculate_hash_set(&refs)
+            .map_err(|e| PowError::RandomX(e.to_string()))?;
+        for (nonce, out) in nonces.iter().zip(outs) {
+            let hash: Hash32 = out
+                .try_into()
+                .map_err(|_| PowError::RandomX("unexpected hash length".into()))?;
+            if U256::from_be_bytes(&hash) <= *target {
+                return Ok(Some((*nonce, hash)));
+            }
+        }
+        Ok(None)
+    }
+}
+
 /// Multi-threaded production RandomX miner supporting both Light (~256 MB) and Full-Memory (2 GB) modes.
 ///
 /// Caches the active epoch's `RandomXCache` (and `RandomXDataset` in `FullMemory` mode) so
@@ -711,21 +753,15 @@ impl RandomXMiner {
         if worker_count == 1 {
             let vm = self.create_worker_vm()?;
             let mut hdr = template_header;
-            let mut hdr_bytes = hdr.to_bytes();
+            let mut batch = NonceBatch::new(&hdr);
             while !cancel.load(Ordering::Acquire) {
-                hdr_bytes[BlockHeader::NONCE_OFFSET..BlockHeader::BYTE_LEN]
-                    .copy_from_slice(&hdr.nonce.to_le_bytes());
-                let out = vm
-                    .calculate_hash(&hdr_bytes)
-                    .map_err(|e| PowError::RandomX(e.to_string()))?;
-                let hash: Hash32 = out
-                    .try_into()
-                    .map_err(|_| PowError::RandomX("unexpected hash length".into()))?;
-                hash_counter.fetch_add(1, Ordering::Relaxed);
-                if U256::from_be_bytes(&hash) <= target {
+                let hit = batch.run(&vm, hdr.nonce, 1, &target)?;
+                hash_counter.fetch_add(MINE_BATCH as u64, Ordering::Relaxed);
+                if let Some((nonce, hash)) = hit {
+                    hdr.nonce = nonce;
                     return Ok(Some((hdr, hash)));
                 }
-                hdr.nonce = hdr.nonce.wrapping_add(1);
+                hdr.nonce = hdr.nonce.wrapping_add(MINE_BATCH as u64);
             }
             return Ok(None);
         }
@@ -776,43 +812,31 @@ impl RandomXMiner {
                     }
                 };
 
-                let mut hdr_bytes = hdr.to_bytes();
+                let mut batch = NonceBatch::new(&hdr);
                 while !cancel_w.load(Ordering::Acquire) && !found_w.load(Ordering::Acquire) {
-                    hdr_bytes[BlockHeader::NONCE_OFFSET..BlockHeader::BYTE_LEN]
-                        .copy_from_slice(&hdr.nonce.to_le_bytes());
-                    let out = match vm.calculate_hash(&hdr_bytes) {
-                        Ok(v) => v,
+                    match batch.run(&vm, hdr.nonce, step, &target) {
+                        Ok(hit) => {
+                            counter_w.fetch_add(MINE_BATCH as u64, Ordering::Relaxed);
+                            if let Some((nonce, hash)) = hit {
+                                let mut slot = winner_w.lock().unwrap();
+                                if slot.is_none() {
+                                    hdr.nonce = nonce;
+                                    *slot = Some((hdr, hash));
+                                    found_w.store(true, Ordering::SeqCst);
+                                }
+                                return;
+                            }
+                        }
                         Err(e) => {
                             let mut slot = err_w.lock().unwrap();
                             if slot.is_none() {
-                                *slot = Some(PowError::RandomX(e.to_string()));
+                                *slot = Some(e);
                             }
                             found_w.store(true, Ordering::SeqCst);
                             return;
                         }
-                    };
-                    let hash: Hash32 = match out.try_into() {
-                        Ok(h) => h,
-                        Err(_) => {
-                            let mut slot = err_w.lock().unwrap();
-                            if slot.is_none() {
-                                *slot = Some(PowError::RandomX("unexpected hash length".into()));
-                            }
-                            found_w.store(true, Ordering::SeqCst);
-                            return;
-                        }
-                    };
-                    counter_w.fetch_add(1, Ordering::Relaxed);
-
-                    if U256::from_be_bytes(&hash) <= target {
-                        let mut slot = winner_w.lock().unwrap();
-                        if slot.is_none() {
-                            *slot = Some((hdr, hash));
-                            found_w.store(true, Ordering::SeqCst);
-                        }
-                        return;
                     }
-                    hdr.nonce = hdr.nonce.wrapping_add(step);
+                    hdr.nonce = hdr.nonce.wrapping_add(step * MINE_BATCH as u64);
                 }
             }));
         }
@@ -1073,6 +1097,52 @@ mod tests {
         // Switching back to Light drops dataset cleanly.
         full_miner.set_mode(RandomXMode::Light);
         assert_eq!(full_miner.mode(), RandomXMode::Light);
+    }
+
+    #[test]
+    fn nonce_batch_reports_winning_nonce_and_hash_with_stride() {
+        let params = NetworkParams::for_network(Network::Devnet);
+        let seed = genesis_randomx_seed(&params);
+        let mut header = BlockHeader {
+            version: 1,
+            prev_hash: [0x56; 32],
+            merkle_root: [0x78; 32],
+            timestamp: params.genesis_timestamp + 7,
+            target_bits: params.initial_target_bits,
+            nonce: 1_000,
+        };
+        let step = 3u64;
+
+        let mut engine = RandomXEngine::new();
+        let expected: Vec<(u64, Hash32)> = (0..MINE_BATCH as u64)
+            .map(|i| {
+                let mut h = header.clone();
+                h.nonce = header.nonce + i * step;
+                (h.nonce, engine.hash_header(seed, &h).unwrap())
+            })
+            .collect();
+        let best = expected
+            .iter()
+            .min_by_key(|(_, hash)| U256::from_be_bytes(hash))
+            .unwrap();
+
+        let mut miner = RandomXMiner::new(RandomXMode::Light);
+        miner.ensure_seed(seed).unwrap();
+        let vm = miner.create_worker_vm().unwrap();
+        let mut batch = NonceBatch::new(&header);
+
+        let target = U256::from_be_bytes(&best.1);
+        let hit = batch.run(&vm, header.nonce, step, &target).unwrap();
+        assert_eq!(hit, Some(*best));
+
+        let below_all = target.sub_checked(U256::from_u64(1)).unwrap();
+        assert_eq!(
+            batch.run(&vm, header.nonce, step, &below_all).unwrap(),
+            None
+        );
+
+        header.nonce = best.0;
+        assert_eq!(engine.hash_header(seed, &header).unwrap(), best.1);
     }
 
     #[test]

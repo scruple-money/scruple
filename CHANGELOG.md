@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **Batched RandomX Mining (`src/pow.rs`):** Miner workers hash 4 nonces per `randomx_calculate_hash_first/next/last` pipeline instead of one `randomx_calculate_hash` call each, overlapping one hash's finalization with the next program's setup. About 16% more H/s per thread in Full-Memory mode (515 to 600 H/s on a Zen 5 core), unchanged in Light mode. `cargo run --release --example bench_pow -- full` reproduces it.
+
 ## [0.0.5] - 2026-12-07
 
 Major Shared Vault (M-of-N SQIsign multisig) release featuring privacy-first rotating HD vault addresses, vault activity history, disaster-resilient dual recovery, zero-firewall Wi-Fi pairing with Scruple Android, and built-in webcam QR scanning (no consensus changes).
