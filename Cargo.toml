@@ -22,6 +22,7 @@ blake3 = "1.5"
 chacha20poly1305 = "0.10"
 clap = { version = "4.5", features = ["derive"] }
 hex = "0.4"
+libc = "0.2"
 rand = "0.8"
 rand_chacha = "0.3"
 randomx-rs = "1.6"
@@ -38,3 +39,6 @@ sqisign-verify = "=0.6.1"
 thiserror = "2.0"
 tungstenite = { version = "0.24", default-features = false, features = ["handshake", "__rustls-tls"] }
 zeroize = { version = "1", features = ["derive"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Power", "Win32_System_SystemInformation", "Win32_System_Threading"] }
