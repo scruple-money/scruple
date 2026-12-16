@@ -7,6 +7,7 @@ pub mod p2p;
 pub mod params;
 pub mod paths;
 pub mod pool;
+pub mod pool_link;
 pub mod pow;
 pub mod rpc;
 pub mod storage;
