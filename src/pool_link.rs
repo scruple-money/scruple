@@ -66,12 +66,11 @@ impl Write for CountedTcp {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KernelTcp {
     pub bytes_received: u64,
-    pub bytes_acked: Option<u64>,
     pub rtt: Duration,
 }
 
 #[cfg(target_os = "linux")]
-pub fn kernel_tcp(tcp: &TcpStream, _written: u64) -> Option<KernelTcp> {
+pub fn kernel_tcp(tcp: &TcpStream) -> Option<KernelTcp> {
     use std::os::fd::AsRawFd;
     let mut info: libc::tcp_info = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of::<libc::tcp_info>() as libc::socklen_t;
@@ -90,13 +89,12 @@ pub fn kernel_tcp(tcp: &TcpStream, _written: u64) -> Option<KernelTcp> {
     }
     Some(KernelTcp {
         bytes_received: info.tcpi_bytes_received,
-        bytes_acked: Some(info.tcpi_bytes_acked),
         rtt: Duration::from_micros(u64::from(info.tcpi_rtt) + 4 * u64::from(info.tcpi_rttvar)),
     })
 }
 
 #[cfg(target_os = "macos")]
-pub fn kernel_tcp(tcp: &TcpStream, written: u64) -> Option<KernelTcp> {
+pub fn kernel_tcp(tcp: &TcpStream) -> Option<KernelTcp> {
     use std::os::fd::AsRawFd;
     let mut info: libc::tcp_connection_info = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of::<libc::tcp_connection_info>() as libc::socklen_t;
@@ -114,13 +112,12 @@ pub fn kernel_tcp(tcp: &TcpStream, written: u64) -> Option<KernelTcp> {
     }
     Some(KernelTcp {
         bytes_received: info.tcpi_rxbytes,
-        bytes_acked: Some(written.saturating_sub(u64::from(info.tcpi_snd_sbbytes))),
         rtt: Duration::from_millis(u64::from(info.tcpi_srtt) + 4 * u64::from(info.tcpi_rttvar)),
     })
 }
 
 #[cfg(windows)]
-pub fn kernel_tcp(tcp: &TcpStream, _written: u64) -> Option<KernelTcp> {
+pub fn kernel_tcp(tcp: &TcpStream) -> Option<KernelTcp> {
     use std::os::windows::io::AsRawSocket;
     use windows_sys::Win32::Networking::WinSock::{TCP_INFO_v0, WSAIoctl, SIO_TCP_INFO};
     let version: u32 = 0;
@@ -144,13 +141,12 @@ pub fn kernel_tcp(tcp: &TcpStream, _written: u64) -> Option<KernelTcp> {
     }
     Some(KernelTcp {
         bytes_received: info.BytesIn,
-        bytes_acked: None,
         rtt: Duration::from_micros(u64::from(info.RttUs)),
     })
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-pub fn kernel_tcp(_tcp: &TcpStream, _written: u64) -> Option<KernelTcp> {
+pub fn kernel_tcp(_tcp: &TcpStream) -> Option<KernelTcp> {
     None
 }
 
@@ -164,7 +160,6 @@ pub fn idle_limit(cadence: Duration, missed_keepalives: u32, round_trip: Duratio
 struct HighWater {
     app_read: u64,
     kernel_received: u64,
-    kernel_acked: u64,
 }
 
 impl HighWater {
@@ -179,9 +174,6 @@ impl HighWater {
         bump(&mut self.app_read, app_read);
         if let Some(k) = kernel {
             bump(&mut self.kernel_received, k.bytes_received);
-            if let Some(acked) = k.bytes_acked {
-                bump(&mut self.kernel_acked, acked);
-            }
         }
         moved
     }
@@ -214,7 +206,7 @@ impl LinkWatch {
     }
 
     pub fn observe(&mut self, tcp: Option<&TcpStream>) {
-        let kernel = tcp.and_then(|t| kernel_tcp(t, self.link.bytes_written()));
+        let kernel = tcp.and_then(kernel_tcp);
         if let Some(k) = kernel {
             self.kernel_rtt = k.rtt;
         }
@@ -321,13 +313,13 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
         watch.observe(Some(ours.tcp()));
         assert_eq!(ours.link().bytes_read(), 0);
-        if kernel_tcp(ours.tcp(), 0).is_some() {
+        if kernel_tcp(ours.tcp()).is_some() {
             assert!(watch.last_moved_at > before);
         }
     }
 
     #[test]
-    fn acked_sends_count_as_moved_where_the_kernel_reports_them() {
+    fn acked_sends_do_not_count_as_moved() {
         let (mut ours, _theirs) = pair();
         let mut watch = LinkWatch::new(ours.link(), Duration::from_secs(1), 1);
         watch.observe(Some(ours.tcp()));
@@ -335,12 +327,7 @@ mod tests {
         ours.write_all(b"ping").unwrap();
         std::thread::sleep(Duration::from_millis(50));
         watch.observe(Some(ours.tcp()));
-        let reports_acks = kernel_tcp(ours.tcp(), ours.link().bytes_written())
-            .is_some_and(|k| k.bytes_acked.is_some());
-        assert_eq!(
-            watch.since_last_byte() < Duration::from_secs(1),
-            reports_acks
-        );
+        assert!(watch.since_last_byte() >= Duration::from_secs(5));
     }
 
     #[test]
@@ -361,7 +348,6 @@ mod tests {
         let k = |r| {
             Some(KernelTcp {
                 bytes_received: r,
-                bytes_acked: None,
                 rtt: Duration::ZERO,
             })
         };
