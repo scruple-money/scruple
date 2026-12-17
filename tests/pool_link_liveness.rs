@@ -153,16 +153,70 @@ fn a_trickling_pool_link_slower_than_one_frame_per_limit_stays_connected() {
     miner.finish();
 }
 
+fn can_unshare() -> bool {
+    std::process::Command::new("unshare")
+        .args(["-rn", "true"])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+fn assert_dead_pool_detected(cut_link: impl FnOnce(u16)) {
+    let keepalive = Duration::from_millis(500);
+    let missed = 2;
+    let limit = keepalive * missed;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let url = format!("ws://127.0.0.1:{port}/ws");
+    let config = PoolMineConfig::new(url, devnet_address(), "dead", 1, false)
+        .with_keepalive(keepalive, missed)
+        .unwrap();
+    let miner = Miner::start(config);
+    let ws = accept_and_welcome(&listener);
+    miner.wait_connected();
+
+    cut_link(port);
+    let dropped_at = Instant::now();
+
+    let why = loop {
+        let snap = miner.telemetry.snapshot();
+        if !snap.connected {
+            break snap.last_error.unwrap_or_default();
+        }
+        assert!(
+            dropped_at.elapsed() < limit + Duration::from_secs(2),
+            "dead pool still connected after {:?}",
+            dropped_at.elapsed()
+        );
+        thread::sleep(Duration::from_millis(20));
+    };
+    let took = dropped_at.elapsed();
+    assert!(why.contains("timed out (idle)"), "{why}");
+    assert!(why.contains("no bytes moved"), "{why}");
+    assert!(
+        took >= limit - Duration::from_millis(100),
+        "dropped too early: {took:?}"
+    );
+    drop(ws);
+    miner.finish();
+}
+
 #[test]
-fn a_dead_pool_is_detected_within_the_derived_limit() {
+fn a_pool_whose_packets_are_dropped_is_detected_within_the_derived_limit() {
     if std::env::var_os("LINK_NETNS").is_none() {
+        if !can_unshare() {
+            println!(
+                "skipped a_pool_whose_packets_are_dropped_is_detected_within_the_derived_limit: unshare -rn true failed on this host"
+            );
+            return;
+        }
         let exe = std::env::current_exe().unwrap();
         let out = std::process::Command::new("unshare")
             .arg("-rn")
             .arg(exe)
             .args([
                 "--exact",
-                "a_dead_pool_is_detected_within_the_derived_limit",
+                "a_pool_whose_packets_are_dropped_is_detected_within_the_derived_limit",
                 "--nocapture",
             ])
             .env("LINK_NETNS", "1")
@@ -187,49 +241,14 @@ fn a_dead_pool_is_detected_within_the_derived_limit() {
         assert!(ok, "{cmd}");
     };
     sh("ip link set lo up");
-
-    let keepalive = Duration::from_millis(500);
-    let missed = 2;
-    let limit = keepalive * missed;
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let url = format!("ws://127.0.0.1:{port}/ws");
-    let config = PoolMineConfig::new(url, devnet_address(), "dead", 1, false)
-        .with_keepalive(keepalive, missed)
-        .unwrap();
-    let miner = Miner::start(config);
-    let ws = accept_and_welcome(&listener);
-    miner.wait_connected();
-
-    sh("nft add table inet linkdrop");
-    sh("nft add chain inet linkdrop out '{ type filter hook output priority 0; }'");
-    sh(&format!(
-        "nft add rule inet linkdrop out tcp sport {port} drop"
-    ));
-    sh(&format!(
-        "nft add rule inet linkdrop out tcp dport {port} drop"
-    ));
-    let dropped_at = Instant::now();
-
-    let why = loop {
-        let snap = miner.telemetry.snapshot();
-        if !snap.connected {
-            break snap.last_error.unwrap_or_default();
-        }
-        assert!(
-            dropped_at.elapsed() < limit + Duration::from_secs(2),
-            "dead pool still connected after {:?}",
-            dropped_at.elapsed()
-        );
-        thread::sleep(Duration::from_millis(20));
-    };
-    let took = dropped_at.elapsed();
-    assert!(why.contains("timed out (idle)"), "{why}");
-    assert!(why.contains("no bytes moved"), "{why}");
-    assert!(
-        took >= limit - Duration::from_millis(100),
-        "dropped too early: {took:?}"
-    );
-    drop(ws);
-    miner.finish();
+    assert_dead_pool_detected(|port| {
+        sh("nft add table inet linkdrop");
+        sh("nft add chain inet linkdrop out '{ type filter hook output priority 0; }'");
+        sh(&format!(
+            "nft add rule inet linkdrop out tcp sport {port} drop"
+        ));
+        sh(&format!(
+            "nft add rule inet linkdrop out tcp dport {port} drop"
+        ));
+    });
 }
