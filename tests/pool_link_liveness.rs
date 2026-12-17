@@ -202,6 +202,11 @@ fn assert_dead_pool_detected(cut_link: impl FnOnce(u16)) {
 }
 
 #[test]
+fn a_silent_pool_holding_the_connection_open_is_detected_within_the_derived_limit() {
+    assert_dead_pool_detected(|_| {});
+}
+
+#[test]
 fn a_pool_whose_packets_are_dropped_is_detected_within_the_derived_limit() {
     if std::env::var_os("LINK_NETNS").is_none() {
         if !can_unshare() {
