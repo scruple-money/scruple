@@ -25,6 +25,7 @@ use crate::crypto::{
     format_address, format_address_bech32m, parse_address, parse_address_for_network, Hash32,
 };
 use crate::params::Network;
+use crate::pool_link::{CountedTcp, LinkWatch};
 use crate::pow::{
     bits_to_target, effective_share_target, hash_difficulty_approx, PoolShareHit, RandomXMiner,
     RandomXMode, U256,
@@ -36,9 +37,10 @@ pub const PROTOCOL_VERSION: &str = "scruple-pool-v1";
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const SESSION_IO_SLICE: Duration = Duration::from_millis(25);
 const WELCOME_TIMEOUT: Duration = Duration::from_secs(10);
-const IDLE_READ_TIMEOUT: Duration = Duration::from_secs(45);
 const PING_INTERVAL: Duration = Duration::from_secs(15);
+const MISSED_KEEPALIVES: u32 = 3;
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 const MAX_WS_FRAME_BYTES: usize = 256 * 1024;
 const BOUNDED_SHARE_QUEUE_CAP: usize = 256;
@@ -211,6 +213,8 @@ pub struct PoolMineConfig {
     pub reconnect_delay: Duration,
     pub expected_network: Option<Network>,
     pub idle: Option<crate::idle::IdleConfig>,
+    pub keepalive: Duration,
+    pub missed_keepalives: u32,
 }
 
 impl PoolMineConfig {
@@ -230,7 +234,28 @@ impl PoolMineConfig {
             reconnect_delay: Duration::from_secs(2),
             expected_network: None,
             idle: None,
+            keepalive: PING_INTERVAL,
+            missed_keepalives: MISSED_KEEPALIVES,
         }
+    }
+
+    pub fn with_keepalive(
+        mut self,
+        keepalive: Duration,
+        missed_keepalives: u32,
+    ) -> Result<Self, String> {
+        if keepalive.is_zero() {
+            return Err("keepalive must be above zero, zero would ping in a tight loop".into());
+        }
+        if missed_keepalives == 0 {
+            return Err(
+                "missed keepalives must be at least 1, zero would drop the pool before its first keepalive is due"
+                    .into(),
+            );
+        }
+        self.keepalive = keepalive;
+        self.missed_keepalives = missed_keepalives;
+        Ok(self)
     }
 
     pub fn with_idle(mut self, idle: Option<crate::idle::IdleConfig>) -> Self {
@@ -506,7 +531,6 @@ const SUPERSEDED_JOB_GRACE_TTL: Duration = Duration::from_secs(30);
 /// Sends an early ping once mining has produced a non-zero `reported_hps` (and at least 3 s have
 /// elapsed since connect) so VarDiff pools learn high-thread worker hashrates promptly after
 /// `--full-mem` dataset initialization finishes, rather than wasting the early ping on `0 H/s`.
-/// Regular keepalive pings continue every [`PING_INTERVAL`] regardless of hashrate.
 fn should_send_ping(
     welcomed: bool,
     sent_initial_hps_ping: bool,
@@ -514,11 +538,12 @@ fn should_send_ping(
     since_last_ping: Duration,
     reported_hps: u64,
     initializing_dataset: bool,
+    keepalive: Duration,
 ) -> bool {
     if !welcomed {
         return false;
     }
-    if since_last_ping >= PING_INTERVAL {
+    if since_last_ping >= keepalive {
         return true;
     }
     !sent_initial_hps_ping
@@ -1688,28 +1713,55 @@ fn parse_job(msg: &PoolServerMsg) -> Result<WorkerJob, String> {
     }
 }
 
-fn set_ws_timeouts(
-    ws: &mut WebSocket<MaybeTlsStream<TcpStream>>,
-    read_timeout: Option<Duration>,
-    write_timeout: Option<Duration>,
-) {
-    match ws.get_mut() {
-        MaybeTlsStream::Plain(tcp) => {
-            let _ = tcp.set_read_timeout(read_timeout);
-            let _ = tcp.set_write_timeout(write_timeout);
-        }
-        MaybeTlsStream::Rustls(tls_stream) => {
-            let _ = tls_stream.get_ref().set_read_timeout(read_timeout);
-            let _ = tls_stream.get_ref().set_write_timeout(write_timeout);
-        }
-        _ => {}
+type PoolWs = WebSocket<MaybeTlsStream<CountedTcp>>;
+
+fn pool_tcp(ws: &PoolWs) -> Option<&CountedTcp> {
+    match ws.get_ref() {
+        MaybeTlsStream::Plain(tcp) => Some(tcp),
+        MaybeTlsStream::Rustls(tls_stream) => Some(tls_stream.get_ref()),
+        _ => None,
     }
 }
 
-fn connect_pool_ws(
-    pool_url: &str,
-    stop: &AtomicBool,
-) -> Result<WebSocket<MaybeTlsStream<TcpStream>>, String> {
+fn set_ws_timeouts(ws: &PoolWs, read_timeout: Option<Duration>, write_timeout: Option<Duration>) {
+    if let Some(tcp) = pool_tcp(ws) {
+        let _ = tcp.tcp().set_read_timeout(read_timeout);
+        let _ = tcp.tcp().set_write_timeout(write_timeout);
+    }
+}
+
+fn observe_link(watch: &mut LinkWatch, ws: &PoolWs) {
+    watch.observe(pool_tcp(ws).map(CountedTcp::tcp));
+}
+
+fn send_while_alive(ws: &mut PoolWs, watch: &mut LinkWatch, msg: Message) -> Result<(), String> {
+    match ws.write(msg) {
+        Ok(()) => {}
+        Err(ref e) if is_would_block_ws(e) => {}
+        Err(e) => return Err(format!("WS write failed: {e}")),
+    }
+    flush_while_alive(ws, watch)
+}
+
+fn flush_while_alive(ws: &mut PoolWs, watch: &mut LinkWatch) -> Result<(), String> {
+    loop {
+        match ws.flush() {
+            Ok(()) => return Ok(()),
+            Err(ref e) if is_would_block_ws(e) => {
+                observe_link(watch, ws);
+                if watch.is_idle() {
+                    return Err(format!(
+                        "pool connection idle while sending: no bytes moved ({})",
+                        watch.summary()
+                    ));
+                }
+            }
+            Err(e) => return Err(format!("WS write failed: {e}")),
+        }
+    }
+}
+
+fn connect_pool_ws(pool_url: &str, stop: &AtomicBool) -> Result<PoolWs, String> {
     let uri: Uri = pool_url
         .parse()
         .map_err(|e| format!("invalid pool URL {pool_url:?}: {e}"))?;
@@ -1759,6 +1811,8 @@ fn connect_pool_ws(
     })?;
     let _ = tcp.set_read_timeout(Some(CONNECT_TIMEOUT));
     let _ = tcp.set_write_timeout(Some(WRITE_TIMEOUT));
+    let _ = tcp.set_nodelay(true);
+    let tcp = CountedTcp::new(tcp);
 
     let ws_cfg = WebSocketConfig {
         max_message_size: Some(MAX_WS_FRAME_BYTES),
@@ -1770,14 +1824,10 @@ fn connect_pool_ws(
     } else {
         Connector::Plain
     };
-    let (mut ws, _resp) =
+    let (ws, _resp) =
         tungstenite::client_tls_with_config(pool_url, tcp, Some(ws_cfg), Some(connector))
             .map_err(|e| format!("WebSocket handshake to {pool_url} failed: {e}"))?;
-    set_ws_timeouts(
-        &mut ws,
-        Some(Duration::from_millis(25)),
-        Some(WRITE_TIMEOUT),
-    );
+    set_ws_timeouts(&ws, Some(SESSION_IO_SLICE), Some(SESSION_IO_SLICE));
     Ok(ws)
 }
 
@@ -2073,7 +2123,13 @@ pub fn run_pool_miner_with_telemetry(
             agent: format!("scruple/{}", env!("CARGO_PKG_VERSION")),
             reported_hps: telemetry.hashrate.load(Ordering::Relaxed),
         };
-        if let Err(e) = ws.send(Message::Text(serde_json::to_string(&hello).unwrap())) {
+        let mut watch = LinkWatch::new(
+            pool_tcp(&ws).map_or_else(Default::default, CountedTcp::link),
+            config.keepalive,
+            config.missed_keepalives,
+        );
+        let hello_msg = Message::Text(serde_json::to_string(&hello).unwrap());
+        if let Err(e) = send_while_alive(&mut ws, &mut watch, hello_msg) {
             let _ = ws.close(None);
             telemetry.update(|s| s.last_error = Some(format!("WS Hello send failed: {e}")));
             sleep_backoff_with_jitter(&stop, &mut backoff);
@@ -2081,7 +2137,8 @@ pub fn run_pool_miner_with_telemetry(
         }
 
         let connected_at = Instant::now();
-        let mut last_rx = Instant::now();
+        let mut ping_sent_at: Option<Instant> = None;
+        let mut last_pool_ping: Option<Instant> = None;
         let mut welcomed = false;
         let mut sent_initial_hps_ping = false;
         let mut last_ping = Instant::now();
@@ -2094,275 +2151,279 @@ pub fn run_pool_miner_with_telemetry(
             //    VarDiff updates take effect before flushing queued shares.
             for _ in 0..32 {
                 match ws.read() {
-                    Ok(Message::Text(txt)) => {
-                        last_rx = Instant::now();
-                        match serde_json::from_str::<PoolServerMsg>(&txt) {
-                            Ok(PoolServerMsg::Welcome {
-                                protocol,
-                                pool_name,
-                                network,
-                                fee_bps,
-                                maturity,
-                                min_payout_grains,
-                                worker_id,
-                                share_difficulty,
-                            }) => {
-                                if protocol != PROTOCOL_VERSION {
-                                    let err = format!(
+                    Ok(Message::Text(txt)) => match serde_json::from_str::<PoolServerMsg>(&txt) {
+                        Ok(PoolServerMsg::Welcome {
+                            protocol,
+                            pool_name,
+                            network,
+                            fee_bps,
+                            maturity,
+                            min_payout_grains,
+                            worker_id,
+                            share_difficulty,
+                        }) => {
+                            if protocol != PROTOCOL_VERSION {
+                                let err = format!(
                                         "unsupported pool protocol {:?} (expected {PROTOCOL_VERSION:?})",
                                         pool_log_str(&protocol)
+                                    );
+                                telemetry.update(|s| s.last_error = Some(err.clone()));
+                                fatal_err = Some(err);
+                                break 'session;
+                            }
+                            let remote_net = parse_network_name(&network);
+                            match (expected_net, remote_net) {
+                                (_, None) => {
+                                    let err = format!(
+                                        "unknown pool network {:?} in Welcome",
+                                        pool_log_str(&network)
                                     );
                                     telemetry.update(|s| s.last_error = Some(err.clone()));
                                     fatal_err = Some(err);
                                     break 'session;
                                 }
-                                let remote_net = parse_network_name(&network);
-                                match (expected_net, remote_net) {
-                                    (_, None) => {
-                                        let err = format!(
-                                            "unknown pool network {:?} in Welcome",
-                                            pool_log_str(&network)
-                                        );
-                                        telemetry.update(|s| s.last_error = Some(err.clone()));
-                                        fatal_err = Some(err);
-                                        break 'session;
-                                    }
-                                    (Some(exp), Some(rem)) if exp != rem => {
-                                        let err = format!(
-                                            "pool network mismatch: pool is on {}, miner expects {}",
-                                            network_name(rem),
-                                            network_name(exp)
-                                        );
-                                        telemetry.update(|s| s.last_error = Some(err.clone()));
-                                        fatal_err = Some(err);
-                                        break 'session;
-                                    }
-                                    _ => {}
+                                (Some(exp), Some(rem)) if exp != rem => {
+                                    let err = format!(
+                                        "pool network mismatch: pool is on {}, miner expects {}",
+                                        network_name(rem),
+                                        network_name(exp)
+                                    );
+                                    telemetry.update(|s| s.last_error = Some(err.clone()));
+                                    fatal_err = Some(err);
+                                    break 'session;
                                 }
-                                welcomed = true;
-                                backoff = base_backoff;
-                                live_share_diff.store(share_difficulty.max(1), Ordering::Relaxed);
-                                eprintln!(
+                                _ => {}
+                            }
+                            welcomed = true;
+                            backoff = base_backoff;
+                            live_share_diff.store(share_difficulty.max(1), Ordering::Relaxed);
+                            eprintln!(
                                     "[pool-miner] connected to {} ({}, {}) worker_id={} fee={fee_bps}bps maturity={maturity} min_payout={min_payout_grains} share_diff={share_difficulty}",
                                     pool_log_str(&pool_name),
                                     pool_log_str(&network),
                                     pool_log_str(&protocol),
                                     pool_log_str(&worker_id),
                                 );
-                                telemetry.update(|s| {
-                                    s.connected = true;
-                                    s.pool_name = sanitize_pool_display_str(&pool_name, 36);
-                                    s.network = sanitize_pool_display_str(&network, 16);
-                                    s.fee_bps = fee_bps;
-                                    s.maturity = maturity;
-                                    s.min_payout_grains = min_payout_grains;
-                                    s.share_difficulty = share_difficulty.max(1);
-                                    s.last_error = None;
-                                });
-                            }
-                            Ok(msg @ PoolServerMsg::Job { .. }) => {
-                                if !welcomed {
-                                    eprintln!(
-                                        "[pool-miner] ignoring Job received before Welcome handshake"
-                                    );
-                                    continue;
-                                }
-                                let clean = matches!(
-                                    msg,
-                                    PoolServerMsg::Job {
-                                        clean_jobs: true,
-                                        ..
-                                    }
-                                );
-                                match parse_job(&msg) {
-                                    Ok(job) => {
-                                        let diff = job.share_difficulty;
-                                        let target_bits = job.header.target_bits;
-                                        let height = if let PoolServerMsg::Job { height, .. } = &msg
-                                        {
-                                            *height
-                                        } else {
-                                            0
-                                        };
-                                        live_share_diff.store(diff.max(1), Ordering::Relaxed);
-                                        current_target_bits = target_bits;
-                                        telemetry.update(|s| {
-                                            s.height = height;
-                                            s.share_difficulty = diff.max(1);
-                                            s.last_error = None;
-                                        });
-                                        if clean {
-                                            if let Some(prev) =
-                                                active_job_cancel.lock().unwrap().take()
-                                            {
-                                                prev.store(true, Ordering::SeqCst);
-                                            }
-                                            active_job_ids.clear();
-                                            drain_stale_events(&share_rx, &priority_blocks);
-                                            current_mining_key = None;
-                                        }
-                                        active_job_ids.insert(job.job_id.clone());
-
-                                        let key = mining_key(&job);
-                                        if current_mining_key.as_ref() != Some(&key) {
-                                            current_mining_key = Some(key);
-                                            let mut guard = active_job_cancel.lock().unwrap();
-                                            if let Some(prev) = guard.take() {
-                                                prev.store(true, Ordering::SeqCst);
-                                            }
-                                            *guard = Some(Arc::clone(&job.cancel));
-                                            drop(guard);
-                                            let _ = job_tx.send(job);
-                                        }
-                                    }
-                                    Err(e) => {
-                                        let e = pool_log_str(&e);
-                                        eprintln!(
-                                            "[pool-miner] ignoring invalid job from pool: {e}"
-                                        );
-                                        telemetry.update(|s| s.last_error = Some(e));
-                                    }
-                                }
-                            }
-                            Ok(PoolServerMsg::SetDifficulty { share_difficulty }) => {
-                                if !welcomed {
-                                    continue;
-                                }
-                                if share_difficulty > 0 {
-                                    live_share_diff.store(share_difficulty, Ordering::Relaxed);
-                                    telemetry.update(|s| s.share_difficulty = share_difficulty);
-                                }
-                            }
-                            Ok(PoolServerMsg::ShareAck {
-                                accepted,
-                                block_found,
-                                share_difficulty,
-                                pending_grains,
-                                paid_grains,
-                                accepted_shares,
-                                rejected_shares,
-                                reason,
-                                ..
-                            }) => {
-                                if !welcomed {
-                                    continue;
-                                }
-                                if let Some(sd) = share_difficulty.filter(|&d| d > 0) {
-                                    live_share_diff.store(sd, Ordering::Relaxed);
-                                }
-                                if block_found {
-                                    eprintln!(
-                                        "[pool-miner] BLOCK FOUND BY POOL! awaiting maturity"
-                                    );
-                                }
-                                if !accepted {
-                                    eprintln!(
-                                        "[pool-miner] share rejected: {}",
-                                        pool_log_str(reason.as_deref().unwrap_or("unknown"))
-                                    );
-                                }
-                                telemetry.update(|s| {
-                                    if let Some(sd) = share_difficulty.filter(|&d| d > 0) {
-                                        s.share_difficulty = sd;
-                                    }
-                                    if let Some(p) = pending_grains {
-                                        s.pending_grains = p;
-                                        s.has_pending_grains = true;
-                                    }
-                                    if let Some(pd) = paid_grains {
-                                        s.paid_grains = pd;
-                                        s.has_paid_grains = true;
-                                    }
-                                    match accepted_shares {
-                                        Some(acc) => s.accepted_shares = acc,
-                                        None if accepted => {
-                                            s.accepted_shares = s.accepted_shares.saturating_add(1)
-                                        }
-                                        None => {}
-                                    }
-                                    match rejected_shares {
-                                        Some(rej) => s.rejected_shares = rej,
-                                        None if !accepted => {
-                                            s.rejected_shares = s.rejected_shares.saturating_add(1)
-                                        }
-                                        None => {}
-                                    }
-                                    if block_found {
-                                        s.blocks_found = s.blocks_found.saturating_add(1);
-                                    }
-                                    if !accepted {
-                                        s.last_error = reason
-                                            .as_deref()
-                                            .map(|r| sanitize_pool_display_str(r, 160));
-                                    }
-                                });
-                            }
-                            Ok(PoolServerMsg::Pong {
-                                pool_hps,
-                                workers,
-                                pending_grains,
-                                ..
-                            }) => {
-                                if !welcomed {
-                                    continue;
-                                }
-                                telemetry.update(|s| {
-                                    if let Some(hps) = pool_hps {
-                                        s.pool_hps = hps;
-                                    }
-                                    if let Some(w) = workers {
-                                        s.pool_workers = w;
-                                    }
-                                    if let Some(p) = pending_grains {
-                                        s.pending_grains = p;
-                                        s.has_pending_grains = true;
-                                    }
-                                });
-                            }
-                            Ok(PoolServerMsg::Error { code, message }) => {
-                                eprintln!("{}", format_pool_server_error_log(&code, &message));
-                                telemetry.update(|s| {
-                                    s.last_error = Some(sanitize_pool_display_str(
-                                        &format!("{code}: {message}"),
-                                        160,
-                                    ));
-                                });
-                            }
-                            Err(e) => {
+                            telemetry.update(|s| {
+                                s.connected = true;
+                                s.pool_name = sanitize_pool_display_str(&pool_name, 36);
+                                s.network = sanitize_pool_display_str(&network, 16);
+                                s.fee_bps = fee_bps;
+                                s.maturity = maturity;
+                                s.min_payout_grains = min_payout_grains;
+                                s.share_difficulty = share_difficulty.max(1);
+                                s.last_error = None;
+                            });
+                        }
+                        Ok(msg @ PoolServerMsg::Job { .. }) => {
+                            if !welcomed {
                                 eprintln!(
-                                    "[pool-miner] malformed pool frame: {}",
-                                    pool_log_str(&e.to_string())
+                                    "[pool-miner] ignoring Job received before Welcome handshake"
                                 );
+                                continue;
+                            }
+                            let clean = matches!(
+                                msg,
+                                PoolServerMsg::Job {
+                                    clean_jobs: true,
+                                    ..
+                                }
+                            );
+                            match parse_job(&msg) {
+                                Ok(job) => {
+                                    let diff = job.share_difficulty;
+                                    let target_bits = job.header.target_bits;
+                                    let height = if let PoolServerMsg::Job { height, .. } = &msg {
+                                        *height
+                                    } else {
+                                        0
+                                    };
+                                    live_share_diff.store(diff.max(1), Ordering::Relaxed);
+                                    current_target_bits = target_bits;
+                                    telemetry.update(|s| {
+                                        s.height = height;
+                                        s.share_difficulty = diff.max(1);
+                                        s.last_error = None;
+                                    });
+                                    if clean {
+                                        if let Some(prev) = active_job_cancel.lock().unwrap().take()
+                                        {
+                                            prev.store(true, Ordering::SeqCst);
+                                        }
+                                        active_job_ids.clear();
+                                        drain_stale_events(&share_rx, &priority_blocks);
+                                        current_mining_key = None;
+                                    }
+                                    active_job_ids.insert(job.job_id.clone());
+
+                                    let key = mining_key(&job);
+                                    if current_mining_key.as_ref() != Some(&key) {
+                                        current_mining_key = Some(key);
+                                        let mut guard = active_job_cancel.lock().unwrap();
+                                        if let Some(prev) = guard.take() {
+                                            prev.store(true, Ordering::SeqCst);
+                                        }
+                                        *guard = Some(Arc::clone(&job.cancel));
+                                        drop(guard);
+                                        let _ = job_tx.send(job);
+                                    }
+                                }
+                                Err(e) => {
+                                    let e = pool_log_str(&e);
+                                    eprintln!("[pool-miner] ignoring invalid job from pool: {e}");
+                                    telemetry.update(|s| s.last_error = Some(e));
+                                }
                             }
                         }
-                    }
-                    Ok(Message::Ping(_)) | Ok(Message::Pong(_)) => {
-                        // `tungstenite` automatically queues Pong replies on Ping; flush when needed.
-                        last_rx = Instant::now();
-                        let _ = ws.flush();
+                        Ok(PoolServerMsg::SetDifficulty { share_difficulty }) => {
+                            if !welcomed {
+                                continue;
+                            }
+                            if share_difficulty > 0 {
+                                live_share_diff.store(share_difficulty, Ordering::Relaxed);
+                                telemetry.update(|s| s.share_difficulty = share_difficulty);
+                            }
+                        }
+                        Ok(PoolServerMsg::ShareAck {
+                            accepted,
+                            block_found,
+                            share_difficulty,
+                            pending_grains,
+                            paid_grains,
+                            accepted_shares,
+                            rejected_shares,
+                            reason,
+                            ..
+                        }) => {
+                            if !welcomed {
+                                continue;
+                            }
+                            if let Some(sd) = share_difficulty.filter(|&d| d > 0) {
+                                live_share_diff.store(sd, Ordering::Relaxed);
+                            }
+                            if block_found {
+                                eprintln!("[pool-miner] BLOCK FOUND BY POOL! awaiting maturity");
+                            }
+                            if !accepted {
+                                eprintln!(
+                                    "[pool-miner] share rejected: {}",
+                                    pool_log_str(reason.as_deref().unwrap_or("unknown"))
+                                );
+                            }
+                            telemetry.update(|s| {
+                                if let Some(sd) = share_difficulty.filter(|&d| d > 0) {
+                                    s.share_difficulty = sd;
+                                }
+                                if let Some(p) = pending_grains {
+                                    s.pending_grains = p;
+                                    s.has_pending_grains = true;
+                                }
+                                if let Some(pd) = paid_grains {
+                                    s.paid_grains = pd;
+                                    s.has_paid_grains = true;
+                                }
+                                match accepted_shares {
+                                    Some(acc) => s.accepted_shares = acc,
+                                    None if accepted => {
+                                        s.accepted_shares = s.accepted_shares.saturating_add(1)
+                                    }
+                                    None => {}
+                                }
+                                match rejected_shares {
+                                    Some(rej) => s.rejected_shares = rej,
+                                    None if !accepted => {
+                                        s.rejected_shares = s.rejected_shares.saturating_add(1)
+                                    }
+                                    None => {}
+                                }
+                                if block_found {
+                                    s.blocks_found = s.blocks_found.saturating_add(1);
+                                }
+                                if !accepted {
+                                    s.last_error = reason
+                                        .as_deref()
+                                        .map(|r| sanitize_pool_display_str(r, 160));
+                                }
+                            });
+                        }
+                        Ok(PoolServerMsg::Pong {
+                            pool_hps,
+                            workers,
+                            pending_grains,
+                            ..
+                        }) => {
+                            if let Some(sent) = ping_sent_at.take() {
+                                watch.app_round_trip(sent.elapsed());
+                            }
+                            if !welcomed {
+                                continue;
+                            }
+                            telemetry.update(|s| {
+                                if let Some(hps) = pool_hps {
+                                    s.pool_hps = hps;
+                                }
+                                if let Some(w) = workers {
+                                    s.pool_workers = w;
+                                }
+                                if let Some(p) = pending_grains {
+                                    s.pending_grains = p;
+                                    s.has_pending_grains = true;
+                                }
+                            });
+                        }
+                        Ok(PoolServerMsg::Error { code, message }) => {
+                            eprintln!("{}", format_pool_server_error_log(&code, &message));
+                            telemetry.update(|s| {
+                                s.last_error = Some(sanitize_pool_display_str(
+                                    &format!("{code}: {message}"),
+                                    160,
+                                ));
+                            });
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "[pool-miner] malformed pool frame: {}",
+                                pool_log_str(&e.to_string())
+                            );
+                        }
+                    },
+                    Ok(Message::Ping(_)) => {
+                        let now = Instant::now();
+                        if let Some(prev) = last_pool_ping.replace(now) {
+                            watch.peer_ping_gap(now - prev);
+                        }
+                        if let Err(e) = flush_while_alive(&mut ws, &mut watch) {
+                            telemetry.update(|s| s.last_error = Some(e));
+                            break 'session;
+                        }
                     }
                     Ok(Message::Close(_)) => {
-                        telemetry.update(|s| s.last_error = Some("pool closed connection".into()));
+                        let why = format!("pool closed connection ({})", watch.summary());
+                        telemetry.update(|s| s.last_error = Some(why));
                         break 'session;
                     }
-                    Ok(_) => {
-                        last_rx = Instant::now();
-                    }
+                    Ok(_) => {}
                     Err(ref e) if is_would_block_ws(e) => break,
                     Err(e) => {
-                        telemetry.update(|s| s.last_error = Some(format!("WS read error: {e}")));
+                        let why = format!("WS read error: {e} ({})", watch.summary());
+                        telemetry.update(|s| s.last_error = Some(why));
                         break 'session;
                     }
                 }
             }
+            observe_link(&mut watch, &ws);
 
             if !welcomed && connected_at.elapsed() >= WELCOME_TIMEOUT {
                 telemetry.update(|s| s.last_error = Some("Welcome handshake timed out".into()));
                 break 'session;
             }
-            if last_rx.elapsed() >= IDLE_READ_TIMEOUT {
-                telemetry
-                    .update(|s| s.last_error = Some("pool connection timed out (idle)".into()));
+            if watch.is_idle() {
+                let why = format!(
+                    "pool connection timed out (idle): no bytes moved either way ({})",
+                    watch.summary()
+                );
+                eprintln!("[pool-miner] {why}");
+                telemetry.update(|s| s.last_error = Some(why));
                 break 'session;
             }
 
@@ -2391,7 +2452,8 @@ pub fn run_pool_miner_with_telemetry(
                     reported_hps: telemetry.hashrate.load(Ordering::Relaxed),
                 };
                 req_id = req_id.wrapping_add(1);
-                if let Err(e) = ws.send(Message::Text(serde_json::to_string(&submit).unwrap())) {
+                let submit_msg = Message::Text(serde_json::to_string(&submit).unwrap());
+                if let Err(e) = send_while_alive(&mut ws, &mut watch, submit_msg) {
                     telemetry.update(|s| s.last_error = Some(format!("WS submit failed: {e}")));
                     break 'session;
                 }
@@ -2434,7 +2496,8 @@ pub fn run_pool_miner_with_telemetry(
                 };
                 req_id = req_id.wrapping_add(1);
                 sent_this_tick += 1;
-                if let Err(e) = ws.send(Message::Text(serde_json::to_string(&submit).unwrap())) {
+                let submit_msg = Message::Text(serde_json::to_string(&submit).unwrap());
+                if let Err(e) = send_while_alive(&mut ws, &mut watch, submit_msg) {
                     telemetry.update(|s| s.last_error = Some(format!("WS submit failed: {e}")));
                     break 'session;
                 }
@@ -2451,6 +2514,7 @@ pub fn run_pool_miner_with_telemetry(
                 last_ping.elapsed(),
                 reported_hps,
                 init_ds,
+                config.keepalive,
             );
             if ping_due {
                 if reported_hps > 0 && !init_ds {
@@ -2461,10 +2525,12 @@ pub fn run_pool_miner_with_telemetry(
                     ts: now_unix_secs(),
                     reported_hps,
                 };
-                if let Err(e) = ws.send(Message::Text(serde_json::to_string(&ping).unwrap())) {
+                let ping_msg = Message::Text(serde_json::to_string(&ping).unwrap());
+                if let Err(e) = send_while_alive(&mut ws, &mut watch, ping_msg) {
                     telemetry.update(|s| s.last_error = Some(format!("WS ping failed: {e}")));
                     break 'session;
                 }
+                ping_sent_at.get_or_insert(last_ping);
             }
         }
 
@@ -2476,6 +2542,14 @@ pub fn run_pool_miner_with_telemetry(
         drain_stale_events(&share_rx, &priority_blocks);
         let _ = ws.close(None);
         telemetry.update(|s| s.connected = false);
+        if welcomed && !stop.load(Ordering::Relaxed) {
+            let why = telemetry.snapshot().last_error.unwrap_or_default();
+            eprintln!(
+                "[pool-miner] session ended after {:.0}s: {}",
+                connected_at.elapsed().as_secs_f64(),
+                pool_log_str(&why)
+            );
+        }
 
         if fatal_err.is_some() || stop.load(Ordering::Relaxed) {
             break;
@@ -2513,6 +2587,21 @@ mod tests {
 
     use crate::params::{Network, NetworkParams};
     use crate::pow::genesis_randomx_seed;
+
+    #[test]
+    fn zero_keepalive_or_zero_missed_is_a_validation_error_not_a_clamp() {
+        let base = || PoolMineConfig::new("ws://127.0.0.1:1/ws", "addr", "w", 1, false);
+        assert!(base().with_keepalive(Duration::ZERO, 3).is_err());
+        assert!(base().with_keepalive(Duration::from_secs(15), 0).is_err());
+        let ok = base().with_keepalive(Duration::from_millis(1), 1).unwrap();
+        assert_eq!(ok.keepalive, Duration::from_millis(1));
+        assert_eq!(ok.missed_keepalives, 1);
+        let default = base();
+        assert_eq!(
+            default.keepalive * default.missed_keepalives,
+            Duration::from_secs(45)
+        );
+    }
 
     #[test]
     fn validate_pool_url_and_plaintext_warning() {
@@ -3647,7 +3736,8 @@ mod tests {
             Duration::from_secs(20),
             Duration::from_secs(20),
             10_000,
-            false
+            false,
+            PING_INTERVAL
         ));
         // During --full-mem dataset init at t=3s (reported_hps=0): do not waste early ping.
         assert!(!should_send_ping(
@@ -3656,7 +3746,8 @@ mod tests {
             Duration::from_secs(3),
             Duration::from_secs(3),
             0,
-            true
+            true,
+            PING_INTERVAL
         ));
         // Still wait if dataset init finished but sampler hasn't recorded non-zero H/s yet.
         assert!(!should_send_ping(
@@ -3665,7 +3756,8 @@ mod tests {
             Duration::from_secs(5),
             Duration::from_secs(5),
             0,
-            false
+            false,
+            PING_INTERVAL
         ));
         // As soon as non-zero hashrate is measured (and >=3s elapsed), send early ping immediately.
         assert!(should_send_ping(
@@ -3674,7 +3766,8 @@ mod tests {
             Duration::from_secs(6),
             Duration::from_secs(6),
             18_600,
-            false
+            false,
+            PING_INTERVAL
         ));
         // Once the initial non-zero hashrate ping has been sent, wait for PING_INTERVAL.
         assert!(!should_send_ping(
@@ -3683,7 +3776,8 @@ mod tests {
             Duration::from_secs(8),
             Duration::from_secs(2),
             18_600,
-            false
+            false,
+            PING_INTERVAL
         ));
         // Keepalive ping still fires at PING_INTERVAL even while initializing_dataset or 0 H/s.
         assert!(should_send_ping(
@@ -3692,7 +3786,17 @@ mod tests {
             PING_INTERVAL,
             PING_INTERVAL,
             0,
-            true
+            true,
+            PING_INTERVAL
+        ));
+        assert!(should_send_ping(
+            true,
+            true,
+            Duration::from_secs(8),
+            Duration::from_millis(500),
+            18_600,
+            false,
+            Duration::from_millis(500)
         ));
     }
 
