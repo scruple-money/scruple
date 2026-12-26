@@ -1492,6 +1492,25 @@ impl ScrupleApp {
                 } else {
                     0
                 };
+                let open_pending_deposits: usize = if is_open {
+                    self.ecash
+                        .snapshot
+                        .as_ref()
+                        .map(|s| {
+                            s.pending_deposits
+                                .iter()
+                                .filter(|d| crate::ecash::is_deposit_active(d.state))
+                                .count()
+                        })
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                let open_pending_sends: usize = if is_open {
+                    self.ecash.pending_send_count()
+                } else {
+                    0
+                };
 
                 ui.label(
                     RichText::new(format!(
@@ -1500,7 +1519,11 @@ impl ScrupleApp {
                     ))
                     .color(p.text_primary),
                 );
-                if open_ecash_grains > 0 || open_unclaimed_outgoing > 0 {
+                if open_ecash_grains > 0
+                    || open_unclaimed_outgoing > 0
+                    || open_pending_deposits > 0
+                    || open_pending_sends > 0
+                {
                     ui.add_space(8.0);
                     let mut parts = Vec::new();
                     if open_ecash_grains > 0 {
@@ -1509,17 +1532,25 @@ impl ScrupleApp {
                             fmt_xsl_sym(open_ecash_grains)
                         ));
                     }
+                    if open_pending_deposits > 0 {
+                        parts.push(format!(
+                            "{open_pending_deposits} pending deposit quote(s) (NOT auto-recoverable from seed alone)"
+                        ));
+                    }
+                    if open_pending_sends > 0 {
+                        parts.push(format!("{open_pending_sends} interrupted pending send(s)"));
+                    }
                     if open_unclaimed_outgoing > 0 {
                         parts.push(format!(
-                            "{open_unclaimed_outgoing} unclaimed outgoing eCash token(s)"
+                            "{open_unclaimed_outgoing} unclaimed sent token(s) in Outbox"
                         ));
                     }
                     ui.label(
                         RichText::new(format!(
                             "⚠ This wallet currently holds {}. Deleting it will also permanently \
-                             remove its local eCash sidecar directory (transaction history and \
-                             unclaimed token records).",
-                            parts.join(" and ")
+                             remove its local eCash sidecar directory (pending deposit quote IDs, \
+                             transaction history, and local outbox memos).",
+                            parts.join(", ")
                         ))
                         .font(FontId::new(12.5, font_semibold()))
                         .color(p.danger),

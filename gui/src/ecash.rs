@@ -67,6 +67,15 @@ pub struct CompletedTransferNotice {
     pub amount_grains: u64,
 }
 
+#[derive(Debug, Clone)]
+pub struct RestoreSummaryNotice {
+    pub fed_name: String,
+    pub unspent_notes_restored: usize,
+    pub restored_balance_grains: u64,
+    pub unclaimed_sent_tokens_restored: usize,
+    pub unclaimed_sent_grains: u64,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct FedMaxQuotes {
     pub send: MaxAmountQuote,
@@ -87,9 +96,14 @@ pub enum EcashModal {
         available_grains: u64,
         pending_change_grains: u64,
         pending_deposits: usize,
+        pending_deposit_grains: u64,
         pending_withdrawals: usize,
         pending_sends: usize,
+        pending_send_grains: u64,
         unclaimed_outgoing: usize,
+        unclaimed_outgoing_grains: u64,
+        legacy_unclaimed_outgoing: usize,
+        confirm_understood: bool,
     },
     OutgoingTokenQr {
         outgoing_id: String,
@@ -97,6 +111,9 @@ pub enum EcashModal {
         amount_grains: u64,
         memo: String,
         token: Zeroizing<String>,
+        show_code: bool,
+        has_lock_descriptor: bool,
+        is_restored: bool,
     },
     ActivityDetail {
         record: EcashActivityRecord,
@@ -145,6 +162,11 @@ pub enum EcashCommand {
     ReclaimOutgoing {
         outgoing_id: String,
     },
+    DismissOutgoing {
+        outgoing_id: String,
+    },
+    CheckSentTokenStatuses,
+    RecoverPending,
     CreateDepositQuote {
         fed_id: String,
         amount_grains: u64,
@@ -198,6 +220,7 @@ pub enum EcashOutcome {
     },
     JoinedFederation(String),
     LeftFederation(String),
+    Restored(RestoreSummaryNotice),
 }
 
 pub enum EcashEvent {
@@ -318,9 +341,11 @@ pub struct EcashUiState {
     pub transfer_in_flight: bool,
     pub last_completed_transfer: Option<CompletedTransferNotice>,
 
-    // Mints manager UI state
+    // Mints manager & restore/outbox UI state
     pub cap_drafts: HashMap<String, String>,
     pub expanded_mints: HashSet<String>,
+    pub last_restore_notice: Option<RestoreSummaryNotice>,
+    pub outbox_show_resolved: bool,
 
     // Active eCash modal (rendered via `ui_kit::show_modal` in `ecash_view.rs`)
     pub modal: Option<EcashModal>,
@@ -387,6 +412,8 @@ impl Default for EcashUiState {
             last_completed_transfer: None,
             cap_drafts: HashMap::new(),
             expanded_mints: HashSet::new(),
+            last_restore_notice: None,
+            outbox_show_resolved: false,
             modal: None,
             generation: 0,
             cmd_tx: None,
@@ -549,6 +576,8 @@ impl EcashUiState {
         self.last_completed_transfer = None;
         self.cap_drafts.clear();
         self.expanded_mints.clear();
+        self.last_restore_notice = None;
+        self.outbox_show_resolved = false;
         self.awaiting_paste = false;
     }
 
@@ -771,6 +800,9 @@ impl EcashUiState {
                                 self.modal = None;
                             }
                         }
+                        EcashOutcome::Restored(notice) => {
+                            self.last_restore_notice = Some(notice);
+                        }
                         EcashOutcome::None => {
                             if clear_busy {
                                 self.send_in_flight = false;
@@ -981,6 +1013,30 @@ impl EcashUiState {
             .count()
     }
 
+    /// Total value (in grains) of sent tokens waiting in the Outbox to be claimed.
+    pub fn unclaimed_outgoing_grains(&self) -> u64 {
+        self.snapshot
+            .as_ref()
+            .map(|s| s.total_unclaimed_sent_grains)
+            .unwrap_or(0)
+    }
+
+    /// Count of interrupted write-ahead sends awaiting recovery.
+    pub fn pending_send_count(&self) -> usize {
+        self.snapshot
+            .as_ref()
+            .map(|s| s.pending_sends.len())
+            .unwrap_or(0)
+    }
+
+    /// Total value (in grains) locked in interrupted write-ahead sends.
+    pub fn pending_send_grains(&self) -> u64 {
+        self.snapshot
+            .as_ref()
+            .map(|s| s.total_pending_send_grains)
+            .unwrap_or(0)
+    }
+
     /// Whether periodic background auto-polling should fire right now.
     pub fn should_auto_poll(&self, spending_tab_open: bool) -> bool {
         if !self.ready
@@ -1002,7 +1058,9 @@ impl EcashUiState {
             .pending_withdrawals
             .iter()
             .any(|w| is_withdrawal_active(w.state));
-        let has_in_flight = has_any_active_transfer || self.unclaimed_outgoing_count() > 0;
+        let has_in_flight = has_any_active_transfer
+            || self.unclaimed_outgoing_count() > 0
+            || self.pending_send_count() > 0;
         if !spending_tab_open && !has_in_flight {
             return false;
         }
@@ -1242,7 +1300,7 @@ fn ecash_worker_main(
         }
     } else if !initial_snap.federations.is_empty() {
         // Silently recover pending WAL operations & refresh mints on open.
-        let _ = session.recover_pending();
+        let rec_report = session.recover_pending().ok();
         let (_ok, _errs) = session.sync_all_lenient();
         let AutoClaimOutcome {
             claimed,
@@ -1257,7 +1315,13 @@ fn ecash_worker_main(
         }
         let snap = session.snapshot();
         let quotes = compute_all_max_quotes(&session);
-        let toast = if !claimed.is_empty() {
+        let recovered_sends = rec_report.as_ref().map(|r| r.recovered_sends).unwrap_or(0);
+        let toast = if recovered_sends > 0 {
+            Some((
+                false,
+                format!("Recovered {recovered_sends} interrupted payment(s) into your Outbox."),
+            ))
+        } else if !claimed.is_empty() {
             let total: u64 = claimed
                 .iter()
                 .fold(0u64, |acc, (_, amt)| acc.saturating_add(*amt));
@@ -1287,6 +1351,7 @@ fn ecash_worker_main(
             EcashCommand::Shutdown => break,
 
             EcashCommand::SyncAll { silent } => {
+                let rec_report = session.recover_pending().ok();
                 let (ok, errs) = session.sync_all_lenient();
                 let AutoClaimOutcome {
                     claimed,
@@ -1301,8 +1366,16 @@ fn ecash_worker_main(
                 }
                 let snap = session.snapshot();
                 let quotes = compute_all_max_quotes(&session);
+                let recovered_sends = rec_report.as_ref().map(|r| r.recovered_sends).unwrap_or(0);
 
-                let toast = if !claimed.is_empty() {
+                let toast = if recovered_sends > 0 {
+                    Some((
+                        false,
+                        format!(
+                            "Recovered {recovered_sends} interrupted payment(s) into your Outbox."
+                        ),
+                    ))
+                } else if !claimed.is_empty() {
                     let total: u64 = claimed
                         .iter()
                         .fold(0u64, |acc, (_, amt)| acc.saturating_add(*amt));
@@ -1344,52 +1417,64 @@ fn ecash_worker_main(
                 });
             }
 
-            EcashCommand::SyncFederation { fed_id } => match session.sync_federation(&fed_id) {
-                Ok(_summary) => {
-                    let AutoClaimOutcome {
-                        claimed,
-                        newly_failed,
-                    } = auto_claim_paid_deposits(&mut session, &mut permanently_failed_claims);
-                    for (qid, msg) in &newly_failed {
-                        send_evt(EcashEvent::DepositClaimFailed {
+            EcashCommand::SyncFederation { fed_id } => {
+                let rec_report = session.recover_pending().ok();
+                match session.sync_federation(&fed_id) {
+                    Ok(_summary) => {
+                        let AutoClaimOutcome {
+                            claimed,
+                            newly_failed,
+                        } = auto_claim_paid_deposits(&mut session, &mut permanently_failed_claims);
+                        for (qid, msg) in &newly_failed {
+                            send_evt(EcashEvent::DepositClaimFailed {
+                                gen,
+                                quote_id: qid.clone(),
+                                message: msg.clone(),
+                            });
+                        }
+                        let snap = session.snapshot();
+                        let quotes = compute_all_max_quotes(&session);
+                        let recovered_sends =
+                            rec_report.as_ref().map(|r| r.recovered_sends).unwrap_or(0);
+                        let toast = if recovered_sends > 0 {
+                            Some((
+                                false,
+                                format!(
+                                    "Synced mint and recovered {recovered_sends} interrupted payment(s) into Outbox."
+                                ),
+                            ))
+                        } else if !claimed.is_empty() {
+                            let total: u64 = claimed
+                                .iter()
+                                .fold(0u64, |acc, (_, a)| acc.saturating_add(*a));
+                            Some((
+                                false,
+                                format!("Synced mint and added {}.", fmt_xsl_clean(total)),
+                            ))
+                        } else if let Some((_, msg)) = newly_failed.first() {
+                            Some((true, format!("Deposit claim failed: {msg}")))
+                        } else {
+                            Some((false, "Mint synced.".into()))
+                        };
+                        send_evt(EcashEvent::Updated {
                             gen,
-                            quote_id: qid.clone(),
-                            message: msg.clone(),
+                            snapshot: Box::new(snap),
+                            max_quotes: quotes,
+                            toast,
+                            outcome: EcashOutcome::None,
+                            clear_busy: true,
+                            from_auto_poll: false,
                         });
                     }
-                    let snap = session.snapshot();
-                    let quotes = compute_all_max_quotes(&session);
-                    let toast = if !claimed.is_empty() {
-                        let total: u64 = claimed
-                            .iter()
-                            .fold(0u64, |acc, (_, a)| acc.saturating_add(*a));
-                        Some((
-                            false,
-                            format!("Synced mint and added {}.", fmt_xsl_clean(total)),
-                        ))
-                    } else if let Some((_, msg)) = newly_failed.first() {
-                        Some((true, format!("Deposit claim failed: {msg}")))
-                    } else {
-                        Some((false, "Mint synced.".into()))
-                    };
-                    send_evt(EcashEvent::Updated {
+                    Err(e) => send_evt(EcashEvent::Error {
                         gen,
-                        snapshot: Box::new(snap),
-                        max_quotes: quotes,
-                        toast,
-                        outcome: EcashOutcome::None,
+                        message: format!("Sync failed: {e}"),
+                        silent: false,
                         clear_busy: true,
                         from_auto_poll: false,
-                    });
+                    }),
                 }
-                Err(e) => send_evt(EcashEvent::Error {
-                    gen,
-                    message: format!("Sync failed: {e}"),
-                    silent: false,
-                    clear_busy: true,
-                    from_auto_poll: false,
-                }),
-            },
+            }
 
             EcashCommand::RetryDefaultMint => match session.ensure_default_mint() {
                 Ok(Some(fed)) => {
@@ -1455,24 +1540,53 @@ fn ecash_worker_main(
                 Ok(res) => {
                     let snap = session.snapshot();
                     let quotes = compute_all_max_quotes(&session);
-                    let msg = if let Some(rest) = res.restore {
-                        format!(
-                            "Joined {} and recovered {}.",
-                            res.federation.display_name,
-                            fmt_xsl_clean(rest.restored_balance_grains),
-                        )
+                    let fed_name = res.federation.display_name.clone();
+                    let fed_id = res.federation.federation_id.clone();
+                    let (msg, restore_notice) = if let Some(rest) = res.restore {
+                        let notice = RestoreSummaryNotice {
+                            fed_name: fed_name.clone(),
+                            unspent_notes_restored: rest.unspent_notes_restored,
+                            restored_balance_grains: rest.restored_balance_grains,
+                            unclaimed_sent_tokens_restored: rest.unclaimed_sent_tokens_restored,
+                            unclaimed_sent_grains: rest.unclaimed_sent_grains,
+                        };
+                        let text = if rest.unclaimed_sent_tokens_restored > 0 {
+                            format!(
+                                "Joined {fed_name}: recovered {} spendable + {} unclaimed sent payment(s) ({}) into Outbox.",
+                                fmt_xsl_clean(rest.restored_balance_grains),
+                                rest.unclaimed_sent_tokens_restored,
+                                fmt_xsl_clean(rest.unclaimed_sent_grains),
+                            )
+                        } else {
+                            format!(
+                                "Joined {fed_name} and recovered {}.",
+                                fmt_xsl_clean(rest.restored_balance_grains),
+                            )
+                        };
+                        (text, Some(notice))
                     } else {
-                        format!("Joined mint: {}.", res.federation.display_name)
+                        (format!("Joined mint: {fed_name}."), None)
                     };
                     send_evt(EcashEvent::Updated {
                         gen,
-                        snapshot: Box::new(snap),
-                        max_quotes: quotes,
+                        snapshot: Box::new(snap.clone()),
+                        max_quotes: quotes.clone(),
                         toast: Some((false, msg)),
-                        outcome: EcashOutcome::JoinedFederation(res.federation.federation_id),
+                        outcome: EcashOutcome::JoinedFederation(fed_id),
                         clear_busy: true,
                         from_auto_poll: false,
                     });
+                    if let Some(notice) = restore_notice {
+                        send_evt(EcashEvent::Updated {
+                            gen,
+                            snapshot: Box::new(snap),
+                            max_quotes: quotes,
+                            toast: None,
+                            outcome: EcashOutcome::Restored(notice),
+                            clear_busy: false,
+                            from_auto_poll: false,
+                        });
+                    }
                 }
                 Err(e) => send_evt(EcashEvent::Error {
                     gen,
@@ -1494,13 +1608,13 @@ fn ecash_worker_main(
                         toast: Some((
                             false,
                             format!(
-                                "Left mint (removed {} note(s)). Unspent funds can still be recovered with your 24-word phrase.",
-                                summary.removed_notes
+                                "Left mint (removed {} note(s), {} outgoing token(s)). Unspent funds and deterministic sent payments can still be recovered with your 24-word phrase.",
+                                summary.removed_notes, summary.removed_outgoing_tokens
                             ),
                         )),
                         outcome: EcashOutcome::LeftFederation(summary.fed_id),
                         clear_busy: true,
-                    from_auto_poll: false,
+                        from_auto_poll: false,
                     });
                 }
                 Err(e) => send_evt(EcashEvent::Error {
@@ -1648,6 +1762,101 @@ fn ecash_worker_main(
                     }
                 }
             }
+
+            EcashCommand::DismissOutgoing { outgoing_id } => {
+                match session.dismiss_outgoing(&outgoing_id) {
+                    Ok(_) => {
+                        let snap = session.snapshot();
+                        let quotes = compute_all_max_quotes(&session);
+                        send_evt(EcashEvent::Updated {
+                            gen,
+                            snapshot: Box::new(snap),
+                            max_quotes: quotes,
+                            toast: Some((false, "Dismissed resolved payment from Outbox.".into())),
+                            outcome: EcashOutcome::None,
+                            clear_busy: true,
+                            from_auto_poll: false,
+                        });
+                    }
+                    Err(e) => send_evt(EcashEvent::Error {
+                        gen,
+                        message: format!("Cannot dismiss payment: {e}"),
+                        silent: false,
+                        clear_busy: true,
+                        from_auto_poll: false,
+                    }),
+                }
+            }
+
+            EcashCommand::CheckSentTokenStatuses => {
+                let (changed, errs) = session.sync_all_sent_token_states();
+                let snap = session.snapshot();
+                let quotes = compute_all_max_quotes(&session);
+                let toast = if !errs.is_empty() && changed == 0 {
+                    Some((true, format!("Status check failed: {}", errs[0].1)))
+                } else if changed > 0 {
+                    Some((
+                        false,
+                        format!("{changed} sent payment(s) updated in Outbox."),
+                    ))
+                } else {
+                    Some((
+                        false,
+                        "All sent payments in Outbox are still unclaimed.".into(),
+                    ))
+                };
+                send_evt(EcashEvent::Updated {
+                    gen,
+                    snapshot: Box::new(snap),
+                    max_quotes: quotes,
+                    toast,
+                    outcome: EcashOutcome::None,
+                    clear_busy: true,
+                    from_auto_poll: false,
+                });
+            }
+
+            EcashCommand::RecoverPending => match session.recover_pending() {
+                Ok(report) => {
+                    let snap = session.snapshot();
+                    let quotes = compute_all_max_quotes(&session);
+                    let total = report.recovered_sends
+                        + report.recovered_mints
+                        + report.recovered_receives
+                        + report.recovered_melts;
+                    let toast = if !report.errors.is_empty() && total == 0 {
+                        Some((true, format!("Recovery failed: {}", report.errors[0])))
+                    } else if report.recovered_sends > 0 {
+                        Some((
+                            false,
+                            format!(
+                                "Recovered {} interrupted payment(s) into your Outbox.",
+                                report.recovered_sends
+                            ),
+                        ))
+                    } else if total > 0 {
+                        Some((false, format!("Recovered {total} interrupted transfer(s).")))
+                    } else {
+                        Some((false, "No interrupted payments remaining.".into()))
+                    };
+                    send_evt(EcashEvent::Updated {
+                        gen,
+                        snapshot: Box::new(snap),
+                        max_quotes: quotes,
+                        toast,
+                        outcome: EcashOutcome::None,
+                        clear_busy: true,
+                        from_auto_poll: false,
+                    });
+                }
+                Err(e) => send_evt(EcashEvent::Error {
+                    gen,
+                    message: format!("Recovery failed: {e}"),
+                    silent: false,
+                    clear_busy: true,
+                    from_auto_poll: false,
+                }),
+            },
 
             EcashCommand::CreateDepositQuote {
                 fed_id,
@@ -1864,18 +2073,38 @@ fn ecash_worker_main(
                     Ok(res) => {
                         let snap = session.snapshot();
                         let quotes = compute_all_max_quotes(&session);
+                        let fed_name = snap
+                            .federations
+                            .iter()
+                            .find(|f| f.federation_id == res.fed_id)
+                            .map(|f| f.display_name.clone())
+                            .unwrap_or_else(|| res.fed_id.chars().take(12).collect());
+                        let toast_msg = if res.unclaimed_sent_tokens_restored > 0 {
+                            format!(
+                                "Recovery complete: {} spendable + {} unclaimed sent payment(s) ({}) restored to Outbox.",
+                                fmt_xsl_clean(res.restored_balance_grains),
+                                res.unclaimed_sent_tokens_restored,
+                                fmt_xsl_clean(res.unclaimed_sent_grains),
+                            )
+                        } else {
+                            format!(
+                                "Recovery complete: {} restored.",
+                                fmt_xsl_clean(res.restored_balance_grains),
+                            )
+                        };
+                        let notice = RestoreSummaryNotice {
+                            fed_name,
+                            unspent_notes_restored: res.unspent_notes_restored,
+                            restored_balance_grains: res.restored_balance_grains,
+                            unclaimed_sent_tokens_restored: res.unclaimed_sent_tokens_restored,
+                            unclaimed_sent_grains: res.unclaimed_sent_grains,
+                        };
                         send_evt(EcashEvent::Updated {
                             gen,
                             snapshot: Box::new(snap),
                             max_quotes: quotes,
-                            toast: Some((
-                                false,
-                                format!(
-                                    "Recovery complete: {} restored.",
-                                    fmt_xsl_clean(res.restored_balance_grains),
-                                ),
-                            )),
-                            outcome: EcashOutcome::None,
+                            toast: Some((false, toast_msg)),
+                            outcome: EcashOutcome::Restored(notice),
                             clear_busy: true,
                             from_auto_poll: false,
                         });
@@ -1931,6 +2160,8 @@ mod tests {
             sqisign_pubkey_hex: "aa".repeat(83),
             default_soft_balance_cap_grains: 10_000_000_000,
             total_available_grains: 0,
+            total_pending_send_grains: 0,
+            total_unclaimed_sent_grains: 0,
             total_pending_change_grains: 0,
             total_pending_deposit_grains: 100_000,
             total_pending_withdrawal_grains: 0,
@@ -1965,10 +2196,14 @@ mod tests {
                 epoch_id: 1,
                 epoch_timestamp: 1_750_000_000,
                 available_grains: 0,
+                pending_send_grains: 0,
+                unclaimed_sent_grains: 0,
                 pending_melt_grains: 0,
                 pending_change_grains: 0,
                 pending_withdrawal_grains: 0,
                 unspent_note_count: 0,
+                pending_send_count: 0,
+                unclaimed_sent_count: 0,
                 soft_balance_cap_grains: 10_000_000_000,
                 is_default: true,
                 needs_consolidation: false,
@@ -1989,6 +2224,7 @@ mod tests {
                 additional_quote_ids: vec![],
             }],
             pending_withdrawals: vec![],
+            pending_sends: vec![],
             outgoing_tokens: vec![],
             activity: vec![],
         }
@@ -2035,5 +2271,45 @@ mod tests {
         ui.receive_auto_join = true;
         ui.close_and_zeroize();
         assert!(!ui.receive_auto_join);
+    }
+
+    #[test]
+    fn pending_sends_triggers_auto_poll_and_restore_notice_clears_on_close() {
+        let mut ui = EcashUiState::default();
+        let (cmd_tx, _cmd_rx) = mpsc::channel();
+        ui.cmd_tx = Some(cmd_tx);
+        ui.ready = true;
+        ui.last_auto_poll = Instant::now() - Duration::from_secs(60);
+
+        let mut snap = dummy_snapshot_with_deposit("mq_done", MintQuoteState::Issued);
+        snap.total_pending_deposit_grains = 0;
+        snap.pending_sends.push(scruple::ecash::PendingSendView {
+            request_id: "swap_interrupted_1".into(),
+            fed_id: snap.federations[0].federation_id.clone(),
+            amount_grains: 25_000,
+            change_grains: 74_999,
+            fee_grains: 1,
+            memo: "interrupted".into(),
+            input_note_count: 1,
+        });
+        snap.total_pending_send_grains = 100_000;
+        ui.apply_snapshot(snap, HashMap::new());
+
+        assert_eq!(ui.pending_send_count(), 1);
+        assert_eq!(ui.pending_send_grains(), 100_000);
+        // Interrupted pending sends MUST trigger background auto-poll even when Spending tab is closed.
+        assert!(ui.should_auto_poll(false));
+
+        ui.last_restore_notice = Some(RestoreSummaryNotice {
+            fed_name: "Test Mint".into(),
+            unspent_notes_restored: 1,
+            restored_balance_grains: 100_000,
+            unclaimed_sent_tokens_restored: 2,
+            unclaimed_sent_grains: 50_000,
+        });
+        ui.outbox_show_resolved = true;
+        ui.close_and_zeroize();
+        assert!(ui.last_restore_notice.is_none());
+        assert!(!ui.outbox_show_resolved);
     }
 }
