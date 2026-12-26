@@ -2,6 +2,8 @@
 //!
 //! All tests are offline and deterministic (zero external network calls).
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
@@ -345,6 +347,8 @@ fn seed_testnet_ecash_store(
             nullifiers_hex: vec![hex::encode([0x99; 32])],
             created_unix: 1_750_000_500,
             status: OutgoingTokenStatus::Unclaimed,
+            send_counter: None,
+            has_lock_descriptor: false,
         }],
         passphrase,
     )
@@ -363,6 +367,7 @@ fn seed_testnet_ecash_store(
                 memo: None,
                 l1_txid: Some(hex::encode([0x12; 32])),
                 quote_id: Some("mq_old".into()),
+                sent_id: None,
                 timestamp_unix: 1_750_000_100,
             },
             EcashActivityRecord {
@@ -374,6 +379,7 @@ fn seed_testnet_ecash_store(
                 memo: Some("coffee".into()),
                 l1_txid: None,
                 quote_id: None,
+                sent_id: Some("out_pending_1".into()),
                 timestamp_unix: 1_750_000_500,
             },
         ],
@@ -1322,6 +1328,231 @@ fn empty_mint_leave_without_force_succeeds_and_max_on_empty_balance_fails_cleanl
         ps_err.contains("Pending sends (WAL):  1"),
         "expected PENDING_SEND safety refusal, got: {ps_err}"
     );
+    assert!(
+        ps_err.contains("deposit quotes") || ps_err.contains("quote IDs"),
+        "expected accurate deposit quote warning in leave safety message, got: {ps_err}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_outbox_balance_pending_sends_dismiss_and_bip39_restore_end_to_end() {
+    let mock = common::MockFedServer::start(CoreNetwork::Devnet, 0x85);
+    let fed_hex = hex::encode(mock.fed_id);
+    let fed_prefix = &fed_hex[..12];
+
+    let dir = temp_dir("cli-sent-recovery");
+    let alice_wallet_path = dir.join("alice.json");
+    let restore_wallet_path = dir.join("restored.json");
+
+    let (alice_l1, alice_mnemonic) = L1Wallet::create_new();
+    alice_l1
+        .save_with_passphrase(&alice_wallet_path, None)
+        .unwrap();
+    let restored_l1 = L1Wallet::from_mnemonic(&alice_mnemonic, 5).unwrap();
+    restored_l1
+        .save_with_passphrase(&restore_wallet_path, None)
+        .unwrap();
+
+    // Setup Alice on the mock Devnet federation, fund 150,000 grains, and send 45,000 grains.
+    let mut alice =
+        EcashSession::open(&alice_wallet_path, &alice_l1, Network::Devnet, None).unwrap();
+    alice
+        .join_federation(std::slice::from_ref(&mock.base_url), None, false)
+        .unwrap();
+    let alice_ecash_dir = alice.dir().to_path_buf();
+    drop(alice);
+    mock.fund_wallet_dir(&alice_ecash_dir, None, &alice_mnemonic, 150_000);
+
+    let send_out = run_cli(
+        &[
+            "ecash",
+            "--network",
+            "devnet",
+            "--wallet",
+            alice_wallet_path.to_str().unwrap(),
+            "send",
+            "0.00045",
+            "--memo",
+            "cli-outbox",
+            "--json",
+        ],
+        &[],
+        None,
+    );
+    assert!(
+        send_out.status.success(),
+        "stderr={}",
+        stderr_str(&send_out)
+    );
+    let sj: serde_json::Value = serde_json::from_str(&stdout_str(&send_out)).unwrap();
+    let sent_id = sj["outgoing_id"].as_str().unwrap().to_string();
+    assert_eq!(sj["amount_grains"], 45_000);
+
+    // 1. `balance --json` exposes `unclaimed_sent_grains` and `pending_send_grains`.
+    let bal_out = run_cli(
+        &[
+            "ecash",
+            "--network",
+            "devnet",
+            "--wallet",
+            alice_wallet_path.to_str().unwrap(),
+            "balance",
+            "--json",
+        ],
+        &[],
+        None,
+    );
+    assert!(bal_out.status.success(), "stderr={}", stderr_str(&bal_out));
+    let bj: serde_json::Value = serde_json::from_str(&stdout_str(&bal_out)).unwrap();
+    assert_eq!(bj["spending"]["available_grains"], 104_999);
+    assert_eq!(bj["spending"]["unclaimed_sent_grains"], 45_000);
+    assert_eq!(bj["spending"]["pending_send_grains"], 0);
+    assert_eq!(bj["federations"][0]["unclaimed_sent_grains"], 45_000);
+
+    // 2. `dismiss` MUST refuse an UNCLAIMED sent token!
+    let dismiss_unclaimed = run_cli(
+        &[
+            "ecash",
+            "--network",
+            "devnet",
+            "--wallet",
+            alice_wallet_path.to_str().unwrap(),
+            "dismiss",
+            &sent_id,
+        ],
+        &[],
+        None,
+    );
+    assert!(!dismiss_unclaimed.status.success());
+
+    // 3. Fresh wallet restored from the SAME 24-word mnemonic via CLI `mints join --restore --json`:
+    //    MUST surface `unclaimed_sent_tokens_restored = 1` and `unclaimed_sent_grains = 45_000`
+    //    WITHOUT mixing the unclaimed sent token into spendable balance!
+    let join_restore = run_cli(
+        &[
+            "ecash",
+            "--network",
+            "devnet",
+            "--wallet",
+            restore_wallet_path.to_str().unwrap(),
+            "mints",
+            "join",
+            &mock.base_url,
+            "--restore",
+            "--json",
+        ],
+        &[],
+        None,
+    );
+    assert!(
+        join_restore.status.success(),
+        "stderr={}",
+        stderr_str(&join_restore)
+    );
+    let jr: serde_json::Value = serde_json::from_str(&stdout_str(&join_restore)).unwrap();
+    assert_eq!(jr["restore"]["restored_balance_grains"], 104_999);
+    assert_eq!(jr["restore"]["unclaimed_sent_tokens_restored"], 1);
+    assert_eq!(jr["restore"]["unclaimed_sent_grains"], 45_000);
+
+    // Human-readable `mints restore` output prints unclaimed sent line cleanly (0 new on idempotent re-run).
+    let rest_human = run_cli(
+        &[
+            "ecash",
+            "--network",
+            "devnet",
+            "--wallet",
+            restore_wallet_path.to_str().unwrap(),
+            "mints",
+            "restore",
+            fed_prefix,
+        ],
+        &[],
+        None,
+    );
+    assert!(
+        rest_human.status.success(),
+        "stderr={}",
+        stderr_str(&rest_human)
+    );
+    assert!(
+        stdout_str(&rest_human).contains("Unclaimed sent restored:"),
+        "{}",
+        stdout_str(&rest_human)
+    );
+
+    // 4. Restored unclaimed sent token appears immediately in `pending --json` (token redacted!)
+    //    and can be 1-click reclaimed via `reclaim <ID>`, then dismissed via `dismiss <ID>`!
+    let pend_json = run_cli(
+        &[
+            "ecash",
+            "--network",
+            "devnet",
+            "--wallet",
+            restore_wallet_path.to_str().unwrap(),
+            "pending",
+            "--json",
+        ],
+        &[],
+        None,
+    );
+    assert!(
+        pend_json.status.success(),
+        "stderr={}",
+        stderr_str(&pend_json)
+    );
+    let pj: serde_json::Value = serde_json::from_str(&stdout_str(&pend_json)).unwrap();
+    assert_eq!(pj["outgoing_tokens"].as_array().unwrap().len(), 1);
+    let restored_out_id = pj["outgoing_tokens"][0]["id"].as_str().unwrap().to_string();
+    assert_eq!(pj["outgoing_tokens"][0]["amount_grains"], 45_000);
+    assert_eq!(pj["outgoing_tokens"][0]["status"], "UNCLAIMED");
+    assert!(pj["outgoing_tokens"][0].get("token").is_none());
+
+    let reclaim_out = run_cli(
+        &[
+            "ecash",
+            "--network",
+            "devnet",
+            "--wallet",
+            restore_wallet_path.to_str().unwrap(),
+            "reclaim",
+            &restored_out_id,
+            "--json",
+        ],
+        &[],
+        None,
+    );
+    assert!(
+        reclaim_out.status.success(),
+        "stderr={}",
+        stderr_str(&reclaim_out)
+    );
+    let rj: serde_json::Value = serde_json::from_str(&stdout_str(&reclaim_out)).unwrap();
+    assert_eq!(rj["amount_grains"], 44_999);
+
+    // Now dismissing the RECLAIMED outbox entry succeeds!
+    let dismiss_ok = run_cli(
+        &[
+            "ecash",
+            "--network",
+            "devnet",
+            "--wallet",
+            restore_wallet_path.to_str().unwrap(),
+            "dismiss",
+            &restored_out_id,
+            "--json",
+        ],
+        &[],
+        None,
+    );
+    assert!(
+        dismiss_ok.status.success(),
+        "stderr={}",
+        stderr_str(&dismiss_ok)
+    );
+    let dj: serde_json::Value = serde_json::from_str(&stdout_str(&dismiss_ok)).unwrap();
+    assert_eq!(dj["dismissed"], true);
 
     let _ = fs::remove_dir_all(&dir);
 }
