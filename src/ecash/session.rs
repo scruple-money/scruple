@@ -8,6 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rand::rngs::OsRng;
 use rand::RngCore;
+use rustls::crypto::CryptoProvider;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use rustls_pki_types::ServerName;
 use serde::de::DeserializeOwned;
@@ -423,8 +424,11 @@ fn autojoin_tls_client_config() -> Arc<ClientConfig> {
         for cert in loaded.certs {
             let _ = roots.add(cert);
         }
+        let provider = CryptoProvider::get_default().expect("rustls provider installed above");
         Arc::new(
-            ClientConfig::builder()
+            ClientConfig::builder_with_provider(Arc::clone(provider))
+                .with_safe_default_protocol_versions()
+                .expect("ring provider supports the default TLS versions")
                 .with_root_certificates(roots)
                 .with_no_client_auth(),
         )

@@ -43,6 +43,9 @@ tokio = { version = "1", features = ["rt-multi-thread", "time", "sync"] }
 tungstenite = { version = "0.24", default-features = false, features = ["handshake", "__rustls-tls"] }
 zeroize = { version = "1", features = ["derive"] }
 
+# No workspace lints to inherit.
+[lints]
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
