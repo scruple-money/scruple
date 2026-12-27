@@ -1639,6 +1639,16 @@ fn parse_drivechain_slot(params: &serde_json::Value) -> Result<u8, String> {
     }
 }
 
+/// The optional miner `fee` of a deposit or peg-out receiver, in grains.
+fn parse_drivechain_fee(params: &serde_json::Value) -> Result<u64, String> {
+    match params.get("fee").filter(|v| !v.is_null()) {
+        None => Ok(0),
+        Some(v) => v
+            .as_u64()
+            .ok_or_else(|| "'fee' must be an integer (grains)".into()),
+    }
+}
+
 /// Parse a template request's optional `votes` and `merge_mine` params:
 ///
 /// - `votes`: `[{slot, vote: "up"|"down"|"abstain", bundle?, candidate?}]`. `up` names the
@@ -1799,14 +1809,15 @@ fn parse_fake_keys(params: &serde_json::Value) -> Result<TaggedOutput, String> {
         .ok_or_else(|| ERR.into())
 }
 
-/// JSON of a bundle: its id, total and receivers.
+/// JSON of a bundle: its id, total and receivers. A receiver's `fee` comes out of its `amount`.
 fn bundle_json(net: crate::params::Network, b: &Bundle) -> serde_json::Value {
     serde_json::json!({
         "bundle": hex::encode(b.id()),
         "amount": b.total(),
-        "receivers": b.receivers().iter().map(|o| serde_json::json!({
+        "receivers": b.receivers().iter().zip(b.fees()).map(|(o, fee)| serde_json::json!({
             "receiver": format_address_bech32m(net, o.addr_version, &o.addr_hash),
             "amount": o.amount,
+            "fee": fee,
         })).collect::<Vec<_>>(),
     })
 }
@@ -1944,7 +1955,12 @@ fn drivechain_rpc(ctx: &Arc<NodeContext>, method: &str, params: &serde_json::Val
                 Ok(r) => r,
                 Err(e) => return err_resp(e),
             };
-            ok_resp(key_resp(&TaggedKey::Deposit { slot, dest }.output(refund)))
+            let fee = match parse_drivechain_fee(params) {
+                Ok(f) => f,
+                Err(e) => return err_resp(e),
+            };
+            let key = TaggedKey::Deposit { slot, dest, fee };
+            ok_resp(key_resp(&key.output(refund)))
         }
         "drivechain_propose" => {
             let slot = match parse_drivechain_slot(params) {
@@ -1952,7 +1968,7 @@ fn drivechain_rpc(ctx: &Arc<NodeContext>, method: &str, params: &serde_json::Val
                 Err(e) => return err_resp(e),
             };
             let Some(list) = params.get("receivers").and_then(|v| v.as_array()) else {
-                return err_resp("missing 'receivers' array of {receiver, amount}");
+                return err_resp("missing 'receivers' array of {receiver, amount, fee?}");
             };
             let mut receivers = Vec::with_capacity(list.len());
             for r in list {
@@ -1967,9 +1983,14 @@ fn drivechain_rpc(ctx: &Arc<NodeContext>, method: &str, params: &serde_json::Val
                     Some(a) if a > 0 => a,
                     _ => return err_resp("'amount' must be a positive integer (grains)"),
                 };
-                receivers.push(Output::new(addr_version, addr_hash, amount));
+                let fee = match parse_drivechain_fee(r) {
+                    Ok(f) if f < amount => f,
+                    Ok(_) => return err_resp("'fee' comes out of 'amount', so it must be smaller"),
+                    Err(e) => return err_resp(e),
+                };
+                receivers.push((Output::new(addr_version, addr_hash, amount), fee));
             }
-            let Some(bundle) = Bundle::new(receivers) else {
+            let Some(bundle) = Bundle::with_fees(receivers) else {
                 return err_resp(format!(
                     "'receivers' must be 1 to {} distinct receivers whose total fits in a u64",
                     drivechain::MAX_BUNDLE
@@ -2128,10 +2149,12 @@ fn event_json(c: &ChainState, height: u64, e: &Event) -> serde_json::Value {
         EventKind::Deposit {
             dest,
             amount,
+            fee,
             outpoint,
         } => {
             v["dest"] = hex::encode(dest).into();
             v["amount"] = (*amount).into();
+            v["fee"] = (*fee).into();
             v["outpoint"] = serde_json::json!(outpoint);
         }
         EventKind::Proposed {

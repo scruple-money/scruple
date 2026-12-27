@@ -14,7 +14,7 @@ use crate::crypto::{
     CryptoError, Hash32,
 };
 use crate::drivechain::{
-    self, DrivechainState, LocalVote, PendingInput, TaggedKey, TaggedOutput, SLOTS,
+    self, BlockSpace, DrivechainState, LocalVote, PendingInput, TaggedKey, TaggedOutput, SLOTS,
 };
 use crate::drivechain_history::{BlockHistory, SlotVote, Totals};
 use crate::drivechain_log::BlockReport;
@@ -2519,11 +2519,12 @@ impl ChainState {
     }
 
     /// Build the miner's treasury tx for the next block, casting `votes`, if there is anything
-    /// to do.
+    /// to do, with the deposits that fit in `space`.
     fn build_drivechain_tx(
         &self,
         next_height: u64,
         votes: &[LocalVote; SLOTS],
+        space: BlockSpace,
     ) -> Option<Transaction> {
         let base = self.drivechain_next_base()?;
         let treasury_utxo = self.store.get_utxo(&base.treasury?).ok().flatten()?;
@@ -2535,6 +2536,7 @@ impl ChainState {
             next_height,
             &pending,
             votes,
+            space,
         )
     }
 
@@ -4895,7 +4897,13 @@ impl ChainState {
         let seed = self.randomx_seed_for(next_height, parent_hash);
 
         // Sort mempool entries by descending fee-per-byte.
-        let mut candidates: Vec<&MempoolEntry> = self.mempool.values().collect();
+        // Announcements pay plain `K` and are never mined.
+        let mut candidates: Vec<&MempoolEntry> = self
+            .mempool
+            .values()
+            .filter(|e| !e.tx.outputs.iter().any(drivechain::pays_plain_k))
+            .filter(|e| self.mempool_entry_still_valid(e, next_height))
+            .collect();
         candidates.sort_by(|a, b| {
             let lhs = (b.fee as u128) * (a.size.max(1) as u128);
             let rhs = (a.fee as u128) * (b.size.max(1) as u128);
@@ -4908,9 +4916,14 @@ impl ChainState {
         // Reserve space for header (85 B) + tx_count varint (3 B) + coinbase (~60 B).
         let mut running_size = BlockHeader::BYTE_LEN + 128;
 
-        // The drivechain treasury tx goes first. Mempool txs conflicting with it can only be
-        // announcements, which are never mined (they pay plain `K`) and are skipped below.
-        if let Some(tx) = self.build_drivechain_tx(next_height, &opts.votes) {
+        // The drivechain treasury tx goes first, but leaves room for the mempool txs that pay better
+        // than its deposits. Only announcements, already left out, can conflict with it.
+        let rivals: Vec<(u64, usize)> = candidates.iter().map(|e| (e.fee, e.size)).collect();
+        let space = BlockSpace {
+            free: MAX_BLOCK_SIZE - running_size,
+            rivals: &rivals,
+        };
+        if let Some(tx) = self.build_drivechain_tx(next_height, &opts.votes, space) {
             let fee = Self::check_tx_without_sigs(&self.params, &tx, next_height, |op| {
                 Ok(self.store.get_utxo(op)?)
             })
@@ -4930,13 +4943,7 @@ impl ChainState {
             if running_size + entry.size > MAX_BLOCK_SIZE {
                 continue;
             }
-            if entry.tx.outputs.iter().any(drivechain::pays_plain_k) {
-                continue;
-            }
             if entry.tx.inputs.iter().any(|op| used_utxos.contains(op)) {
-                continue;
-            }
-            if !self.mempool_entry_still_valid(entry, next_height) {
                 continue;
             }
             let Some(new_total_fees) = total_fees.checked_add(entry.fee) else {

@@ -11,7 +11,7 @@ use crate::codec::{CodecError, CodecResult, Decoder, Encoder};
 use crate::crypto::Hash32;
 use crate::drivechain::{
     auth_tagged_key, bond_refund, initial_state, is_refund_spend, read_bond, write_bond, Bundle,
-    Candidate, DrivechainState, TaggedKey, TaggedOutput, KICK_AGE, SLOTS,
+    Candidate, DrivechainState, TaggedOutput, KICK_AGE, SLOTS,
 };
 use crate::params::NetworkParams;
 use crate::types::{Block, OutPoint, Output, Utxo};
@@ -47,10 +47,12 @@ pub enum Refunded {
 /// Something that happened to one slot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EventKind {
-    /// Coins entered the slot for a sidechain destination.
+    /// Coins entered the slot for a sidechain destination. `amount` is what the slot was credited,
+    /// after the miner took `fee`.
     Deposit {
         dest: Hash32,
         amount: u64,
+        fee: u64,
         outpoint: OutPoint,
     },
     /// A bundle became a candidate, with its first vote. The slot was credited its whole bond,
@@ -174,7 +176,7 @@ pub struct SlotTotals {
     pub proposals: u64,
     pub bonds: u64,
     pub payouts: u64,
-    /// Coins paid to the receivers of peg-outs, without the bonds.
+    /// Coins the slot paid for peg-outs, their miner fees included, without the bonds.
     pub paid: u64,
     pub bonds_returned: u64,
     pub dropped: u64,
@@ -302,17 +304,14 @@ impl BlockHistory {
                 };
                 let Some(slot) = key.slot() else { continue };
                 let (amount, outpoint) = (utxo.output.amount, *op);
-                let dest = key.keys().iter().find_map(|k| match k {
-                    TaggedKey::Deposit { dest, .. } => Some(*dest),
-                    _ => None,
-                });
-                let kind = match (dest, key.bundle()) {
-                    (Some(dest), _) if is_treasury => EventKind::Deposit {
+                let kind = match (key.deposit(), key.bundle()) {
+                    (Some((dest, fee)), _) if is_treasury => EventKind::Deposit {
                         dest,
-                        amount,
+                        amount: amount.saturating_sub(fee),
+                        fee,
                         outpoint,
                     },
-                    (Some(dest), _) => EventKind::Refunded {
+                    (Some((dest, _)), _) => EventKind::Refunded {
                         what: Refunded::Deposit(dest),
                         amount,
                         outpoint,
@@ -406,7 +405,10 @@ impl BlockHistory {
         }
         enc.write_varint(self.events.len() as u64);
         for e in &self.events {
-            enc.write_u8(e.kind.tag());
+            enc.write_u8(match e.kind {
+                EventKind::Deposit { fee: 1.., .. } => TAG_DEPOSIT_WITH_FEE,
+                _ => e.kind.tag(),
+            });
             enc.write_u8(e.slot);
             enc.write_u8(e.txid.is_some().into());
             if let Some(id) = &e.txid {
@@ -494,16 +496,23 @@ impl BlockHistory {
     }
 }
 
+/// Stored tag of a deposit followed by its fee. Those without one are stored as before fees existed.
+const TAG_DEPOSIT_WITH_FEE: u8 = 7;
+
 fn encode_kind(enc: &mut Encoder, kind: &EventKind) {
     match kind {
         EventKind::Deposit {
             dest,
             amount,
+            fee,
             outpoint,
         } => {
             enc.write_bytes(dest);
             enc.write_varint(*amount);
             outpoint.encode(enc);
+            if *fee > 0 {
+                enc.write_varint(*fee);
+            }
         }
         EventKind::Proposed {
             bundle,
@@ -570,10 +579,14 @@ fn encode_kind(enc: &mut Encoder, kind: &EventKind) {
 
 fn decode_kind(dec: &mut Decoder<'_>, tag: u8) -> CodecResult<EventKind> {
     Ok(match tag {
-        0 => EventKind::Deposit {
+        0 | TAG_DEPOSIT_WITH_FEE => EventKind::Deposit {
             dest: dec.read_array::<32>()?,
             amount: dec.read_varint()?,
             outpoint: OutPoint::decode(dec)?,
+            fee: match tag {
+                TAG_DEPOSIT_WITH_FEE => dec.read_varint()?,
+                _ => 0,
+            },
         },
         1 => EventKind::Proposed {
             bundle: Bundle::decode(dec)?,
@@ -762,11 +775,13 @@ pub struct SlotBlock {
     pub hash: Hash32,
     pub prev_hash: Hash32,
     pub timestamp: u64,
-    /// `(sidechain destination, grains)` of every deposit, in the treasury tx's input order.
+    /// `(sidechain destination, grains)` of every deposit, in the treasury tx's input order. The
+    /// grains are what the slot was credited, after the miner fee.
     pub deposits: Vec<(Hash32, u64)>,
-    /// What the slot paid to the receivers of its peg-outs. Bonds and other slots' peg-outs are
-    /// not here, even if they pay the same address the same amount.
-    pub payouts: Vec<Output>,
+    /// `(receiver, fee)` of every payout of the slot's peg-outs. The receiver's amount is what left
+    /// the slot; it got that minus the fee, which it should have agreed to. Bonds and other slots'
+    /// peg-outs are not here, even if they pay the same address the same amount.
+    pub payouts: Vec<(Output, u64)>,
 }
 
 impl SlotBlock {
@@ -794,8 +809,10 @@ impl SlotBlock {
                     for r in e["receivers"].as_array()? {
                         let (version, h) =
                             crate::crypto::parse_address(r["receiver"].as_str()?).ok()?;
-                        b.payouts
-                            .push(Output::new(version, h, r["amount"].as_u64()?));
+                        // Nodes that predate fees don't report them.
+                        let fee = r.get("fee").map_or(Some(0), |f| f.as_u64())?;
+                        let receiver = Output::new(version, h, r["amount"].as_u64()?);
+                        b.payouts.push((receiver, fee));
                     }
                 }
                 _ => {}
@@ -808,6 +825,7 @@ impl SlotBlock {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::drivechain::TaggedKey;
     use crate::params::Network;
     use crate::types::{BlockHeader, Transaction, TxAuth};
 
@@ -854,6 +872,13 @@ mod tests {
             EventKind::Deposit {
                 dest: [3; 32],
                 amount: 5_000,
+                fee: 0,
+                outpoint,
+            },
+            EventKind::Deposit {
+                dest: [3; 32],
+                amount: 5_000,
+                fee: 300,
                 outpoint,
             },
             EventKind::Proposed {
@@ -877,7 +902,7 @@ mod tests {
                 bond: refund,
             },
             EventKind::Dropped {
-                bundle: bundle(2),
+                bundle: Bundle::with_fees(vec![(Output::new_v1([2; 32], 1_000), 30)]).unwrap(),
                 reason: DropReason::Hopeless,
                 votes: 4,
             },
@@ -971,6 +996,7 @@ mod tests {
             TaggedKey::Deposit {
                 slot,
                 dest: [slot; 32],
+                fee: 3,
             }
             .output(refund)
         };
@@ -1057,7 +1083,8 @@ mod tests {
             ]
         );
         assert_eq!(h.totals[1].bonds, 200_003);
-        assert_eq!(h.totals[4].deposited, 100_003);
+        // The deposit without its fee.
+        assert_eq!(h.totals[4].deposited, 100_000);
         assert_eq!((h.totals[2].paid, h.totals[3].paid), (1_000, 1_000));
         assert_eq!(h.totals[5], SlotTotals::default());
     }
@@ -1138,9 +1165,14 @@ mod tests {
         });
         let b = SlotBlock::from_json(&v, 2).unwrap();
         assert_eq!((b.height, b.timestamp), (5, 77));
-        assert_eq!(b.payouts, [Output::new_v1([7; 32], 1_000)]);
+        assert_eq!(b.payouts, [(Output::new_v1([7; 32], 1_000), 0)]);
         assert_eq!(b.deposits, [([10; 32], 9)]);
         assert!(SlotBlock::from_json(&v, 1).unwrap().payouts.is_empty());
+        v["events"][2]["receivers"][0]["fee"] = 40.into();
+        let b = SlotBlock::from_json(&v, 2).unwrap();
+        assert_eq!(b.payouts, [(Output::new_v1([7; 32], 1_000), 40)]);
+        v["events"][2]["receivers"][0]["fee"] = "40".into();
+        assert!(SlotBlock::from_json(&v, 2).is_none());
         v.as_object_mut().unwrap().remove("events");
         assert!(SlotBlock::from_json(&v, 2).is_none());
     }

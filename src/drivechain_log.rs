@@ -3,7 +3,7 @@
 //! The lines are written from the same [`BlockHistory`] the node stores.
 
 use crate::crypto::{format_address_bech32m, Hash32};
-use crate::drivechain::{announced_keys, Bundle, TaggedKey, TaggedOutput};
+use crate::drivechain::{announced_keys, Bundle};
 use crate::drivechain_history::{
     BlockHistory, Cast, DropReason, Event, EventKind, Refunded, SlotVote,
 };
@@ -82,12 +82,13 @@ fn vote(params: &NetworkParams, v: &SlotVote) -> String {
 fn event_line(params: &NetworkParams, height: u64, e: &Event) -> String {
     let (net, slot) = (params.network, e.slot);
     match &e.kind {
-        EventKind::Deposit { dest, amount, .. } => {
-            format!(
-                "deposit: slot={slot} amount={amount} dest={}",
-                hex::encode(dest)
-            )
-        }
+        EventKind::Deposit {
+            dest, amount, fee, ..
+        } => format!(
+            "deposit: slot={slot} amount={amount}{} dest={}",
+            fee_suffix(*fee),
+            hex::encode(dest)
+        ),
         EventKind::Proposed {
             bundle: b, refund, ..
         } => format!(
@@ -173,23 +174,26 @@ fn announcement_lines(
                     bundle(network, &b, None)
                 ));
             }
-            let dest = deposit_dest(key)?;
+            let (dest, fee) = key.deposit()?;
             Some(format!(
-                "announced deposit: slot={slot} amount={amount} dest={}",
+                "announced deposit: slot={slot} amount={amount}{} dest={}",
+                fee_suffix(fee),
                 hex::encode(dest)
             ))
         })
         .collect()
 }
 
-fn deposit_dest(o: &TaggedOutput) -> Option<Hash32> {
-    o.keys().iter().find_map(|k| match k {
-        TaggedKey::Deposit { dest, .. } => Some(*dest),
-        _ => None,
-    })
+fn fee_suffix(fee: u64) -> String {
+    if fee == 0 {
+        String::new()
+    } else {
+        format!(" fee={fee}")
+    }
 }
 
-/// The full bundle id (what a miner votes with), who it pays, and its bond refund.
+/// The full bundle id (what a miner votes with), who it pays (as `address:amount`, or
+/// `address:amount-fee`), and its bond refund.
 fn bundle(network: Network, b: &Bundle, bond: Option<&Output>) -> String {
     let pay = |o: &Output| {
         format!(
@@ -198,7 +202,15 @@ fn bundle(network: Network, b: &Bundle, bond: Option<&Output>) -> String {
             o.amount
         )
     };
-    let receivers: Vec<String> = b.receivers().iter().map(pay).collect();
+    let receivers: Vec<String> = b
+        .receivers()
+        .iter()
+        .zip(b.fees())
+        .map(|(r, fee)| match fee {
+            0 => pay(r),
+            _ => format!("{}-{fee}", pay(r)),
+        })
+        .collect();
     format!(
         "bundle={} total={} pays={}{}",
         hex::encode(b.id()),
@@ -211,7 +223,9 @@ fn bundle(network: Network, b: &Bundle, bond: Option<&Output>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::drivechain::{build_announcement, initial_state, Candidate};
+    use crate::drivechain::{
+        build_announcement, initial_state, Candidate, TaggedKey, TaggedOutput,
+    };
     use crate::types::{Block, BlockHeader};
 
     fn cand(b: u8, votes: u32, height: u64) -> Candidate {
@@ -284,10 +298,16 @@ mod tests {
         let deposit = TaggedKey::Deposit {
             slot: 1,
             dest: [0xd1; 32],
+            fee: 70,
         }
         .output(None);
         let receiver = Output::new_v1([0xaa; 32], 15_000);
-        let proposal = TaggedKey::Withdraw { slot: 2, receiver }.output(None);
+        let proposal = TaggedKey::Withdraw {
+            slot: 2,
+            receiver,
+            fee: 80,
+        }
+        .output(None);
         let inputs: Vec<(OutPoint, Utxo, TaggedOutput)> = [(deposit, 50_000), (proposal, 100_000)]
             .into_iter()
             .enumerate()
@@ -315,12 +335,12 @@ mod tests {
         assert_eq!(
             lines[0],
             format!(
-                "announced deposit: slot=1 amount=50000 dest={}",
+                "announced deposit: slot=1 amount=50000 fee=70 dest={}",
                 "d1".repeat(32)
             )
         );
         assert!(lines[1].starts_with("announced peg-out proposal: slot=2 bundle="));
-        assert!(lines[1].contains(":15000") && lines[1].ends_with("bond=100000"));
+        assert!(lines[1].contains(":15000-80") && lines[1].ends_with("bond=100000"));
 
         tx.outputs[0].addr_hash = [1; 32];
         assert!(announcement_lines(Network::Devnet, &tx, find).is_empty());

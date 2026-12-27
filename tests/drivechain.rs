@@ -1,15 +1,18 @@
 //! End-to-end devnet tests for the BIP-300-style drivechain soft fork: treasury bootstrap,
-//! deposits, peg-out proposals, grind-recovered votes, approved payouts, candidate kicks
-//! and the consensus restrictions on tagged outputs.
+//! deposits, peg-out proposals, grind-recovered votes, approved payouts, candidate kicks,
+//! the consensus restrictions on tagged outputs, and miners that break any of it.
 
 use std::cell::RefCell;
 
 use scruple::chain::{now_unix_secs, ChainError, ChainState, TemplateOptions};
 use scruple::crypto::{address_hash_from_pubkey, generate_keypair_from_seed, sign_message, Hash32};
-use scruple::drivechain::{initial_state, Bundle, LocalVote, Owed, TaggedKey, TaggedOutput, SLOTS};
+use scruple::drivechain::{
+    initial_state, Bundle, Candidate, DrivechainState, LocalVote, Owed, TaggedKey, TaggedOutput,
+    MAX_CANDIDATES, PROPOSAL_BOND, SLOTS,
+};
 use scruple::drivechain_history::{BlockHistory, Cast, EventKind, Refunded, SlotTotals};
 use scruple::params::{
-    Network, NetworkParams, ADDR_VERSION_MULTISIG_SQISIGN_L1, ADDR_VERSION_SQISIGN_L1,
+    Network, NetworkParams, ADDR_VERSION_MULTISIG_SQISIGN_L1, ADDR_VERSION_SQISIGN_L1, MAX_TX_IO,
 };
 use scruple::pow::RandomXEngine;
 use scruple::types::{Block, OutPoint, Output, Transaction, TxAuth};
@@ -258,6 +261,7 @@ fn drivechain_full_lifecycle_on_devnet() {
     let depo = TaggedKey::Deposit {
         slot: 2,
         dest: [0xd5; 32],
+        fee: 0,
     };
     chain.drivechain_register(depo.output(None));
     mine_to(
@@ -272,6 +276,7 @@ fn drivechain_full_lifecycle_on_devnet() {
     let cand = TaggedKey::Withdraw {
         slot: 2,
         receiver: receiver.clone(),
+        fee: 0,
     };
     chain.drivechain_register(cand.output(None));
     let tx = spend(
@@ -408,6 +413,7 @@ fn drivechain_invalid_treasury_movements_and_zero_vote_candidates() {
     let cand = TaggedKey::Withdraw {
         slot: 0,
         receiver: Output::new_v1([0xab; 32], 1_000),
+        fee: 0,
     };
     let tx = spend(
         &chain,
@@ -510,11 +516,13 @@ fn drivechain_invalid_treasury_movements_and_zero_vote_candidates() {
     let rival = TaggedKey::Withdraw {
         slot: 0,
         receiver: rival_receiver.clone(),
+        fee: 0,
     };
     let filler_receiver = Output::new_v1([0xce; 32], 2_500);
     let filler = TaggedKey::Withdraw {
         slot: 0,
         receiver: filler_receiver.clone(),
+        fee: 0,
     };
     chain.drivechain_register(rival.output(None));
     chain.drivechain_register(filler.output(None));
@@ -545,10 +553,12 @@ fn drivechain_invalid_treasury_movements_and_zero_vote_candidates() {
     let third = TaggedKey::Withdraw {
         slot: 0,
         receiver: last_receiver.clone(),
+        fee: 0,
     };
     let cheap = TaggedKey::Withdraw {
         slot: 1,
         receiver: last_receiver.clone(),
+        fee: 0,
     };
     chain.drivechain_register(third.output(None));
     chain.drivechain_register(cheap.output(None));
@@ -612,6 +622,7 @@ fn drivechain_state_follows_reorgs() {
     let depo = TaggedKey::Deposit {
         slot: 1,
         dest: [0x42; 32],
+        fee: 0,
     };
 
     // Shared history: h1..h3 plain, h4 bootstrap, h5 deposit coinbase, h6 plain.
@@ -698,10 +709,12 @@ fn drivechain_announcements_let_any_miner_include_outputs() {
     let cand = TaggedKey::Withdraw {
         slot: 1,
         receiver: receiver.clone(),
+        fee: 0,
     };
     let depo = TaggedKey::Deposit {
         slot: 3,
         dest: [0xd3; 32],
+        fee: 0,
     };
     let tx = spend(
         &chain,
@@ -840,11 +853,13 @@ fn drivechain_refund_path_lets_the_creator_take_back_outputs_not_yet_included() 
     let refunded = TaggedKey::Withdraw {
         slot: 0,
         receiver: Output::new_v1([0xa1; 32], 1_000),
+        fee: 0,
     }
     .output(Some(p_pk));
     let kept = TaggedKey::Withdraw {
         slot: 1,
         receiver: Output::new_v1([0xa2; 32], 1_000),
+        fee: 0,
     }
     .output(Some(p_pk));
     let tx = spend(
@@ -930,6 +945,7 @@ fn drivechain_state_survives_a_restart() {
     let cand = TaggedKey::Withdraw {
         slot: 4,
         receiver: receiver.clone(),
+        fee: 0,
     };
     let before = {
         let mut chain = ChainState::open(params, &dir, &mut pow).unwrap();
@@ -990,6 +1006,7 @@ fn approved_peg_out(chain: &mut ChainState, m: &Miner, pow: &mut RandomXEngine) 
     let depo = TaggedKey::Deposit {
         slot: 2,
         dest: [0xd5; 32],
+        fee: 0,
     };
     chain.drivechain_register(depo.output(None));
     mine_to(chain, ADDR_VERSION_MULTISIG_SQISIGN_L1, depo.address(), pow); // h5
@@ -997,6 +1014,7 @@ fn approved_peg_out(chain: &mut ChainState, m: &Miner, pow: &mut RandomXEngine) 
     let cand = TaggedKey::Withdraw {
         slot: 2,
         receiver: receiver.clone(),
+        fee: 0,
     };
     chain.drivechain_register(cand.output(None));
     let tx = spend(
@@ -1140,6 +1158,7 @@ fn stale_candidates_are_kicked_without_a_treasury_tx() {
     let cand = TaggedKey::Withdraw {
         slot: 0,
         receiver: receiver.clone(),
+        fee: 0,
     };
     chain.drivechain_register(cand.output(None));
     let tx = spend(
@@ -1199,6 +1218,7 @@ fn bundled_peg_outs_are_announced_voted_and_paid_together() {
     let depo = TaggedKey::Deposit {
         slot: 2,
         dest: [0xd5; 32],
+        fee: 0,
     };
     chain.drivechain_register(depo.output(None));
     mine_to(
@@ -1298,6 +1318,7 @@ fn late_proposals_get_a_full_window_and_hopeless_ones_are_kicked() {
         let cand = TaggedKey::Withdraw {
             slot: 0,
             receiver: receiver.clone(),
+            fee: 0,
         };
         chain.drivechain_register(cand.output(None));
         let tx = spend(
@@ -1381,6 +1402,7 @@ fn only_one_output_is_included_per_bundle_so_the_others_can_be_refunded() {
     let cand = TaggedKey::Withdraw {
         slot: 0,
         receiver: receiver.clone(),
+        fee: 0,
     };
     // The same bundle proposed by two people, one of them twice.
     let (pk1, _) = generate_keypair_from_seed([0x21; 32]);
@@ -1433,4 +1455,1155 @@ fn only_one_output_is_included_per_bundle_so_the_others_can_be_refunded() {
     assert_eq!(chain.drivechain_pending().unwrap().len(), 1);
     mine(&mut chain, &m, &mut pow); // h7
     assert_eq!(chain.utxos_for_addresses(&[[0xde; 32]]).len(), 1);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Malicious miners. The blocks below have valid proof of work, and unless noted otherwise their
+// txs are properly signed and their amounts add up, so only the drivechain rules can reject them.
+// ---------------------------------------------------------------------------------------------
+
+/// The drivechain state at the tip, once there is a treasury.
+fn state(chain: &ChainState) -> DrivechainState {
+    chain.drivechain_state().unwrap()
+}
+
+/// The confirmed outputs paying `o`.
+fn outputs_of(chain: &ChainState, o: &TaggedOutput) -> Vec<(OutPoint, TaggedOutput)> {
+    chain
+        .utxos_for_addresses(&[o.address()])
+        .into_iter()
+        .map(|(op, _)| (op, o.clone()))
+        .collect()
+}
+
+/// Spend `inputs` to `outputs`, everything sorted and signed with the public key `K`.
+fn sign_with_k(
+    chain: &ChainState,
+    mut inputs: Vec<(OutPoint, TaggedOutput)>,
+    mut outputs: Vec<Output>,
+) -> Transaction {
+    inputs.sort_by_key(|(op, _)| *op);
+    outputs.sort();
+    let spent: Vec<_> = inputs
+        .iter()
+        .map(|(op, _)| chain.get_utxo(op).unwrap())
+        .collect();
+    let mut tx = Transaction {
+        coinbase_height: None,
+        inputs: inputs.iter().map(|(op, _)| *op).collect(),
+        outputs,
+        auth: Vec::new(),
+    };
+    let sighash = tx.sighash(&spent);
+    for (_, o) in &inputs {
+        if !tx.auth.iter().any(|a| a.addr_hash() == o.address()) {
+            tx.auth.push(o.sign_auth(&sighash).unwrap());
+        }
+    }
+    tx.auth.sort_by_key(|a| (a.addr_version(), a.addr_hash()));
+    tx
+}
+
+/// A treasury tx that also spends `inputs`, pays `payouts` and leaves everything else in a new
+/// treasury committing to `next`, whatever the rules say about any of it.
+fn forged_treasury_tx(
+    chain: &ChainState,
+    inputs: &[(OutPoint, TaggedOutput)],
+    payouts: &[Output],
+    next: &DrivechainState,
+) -> Transaction {
+    let st = state(chain);
+    let mut all = vec![(st.treasury.unwrap(), st.committed_key().output(None))];
+    all.extend(inputs.iter().cloned());
+    let total: u64 = all
+        .iter()
+        .map(|(op, _)| chain.get_utxo(op).unwrap().output.amount)
+        .sum();
+    let paid: u64 = payouts.iter().map(|o| o.amount).sum();
+    let mut outputs = payouts.to_vec();
+    outputs.push(Output::new_v2(next.treasury_address(), total - paid));
+    sign_with_k(chain, all, outputs)
+}
+
+/// A solved block on the tip of `chain` with just a coinbase and `txs`, keeping their fees.
+fn block_with(
+    chain: &ChainState,
+    m: &Miner,
+    txs: Vec<Transaction>,
+    pow: &mut RandomXEngine,
+) -> Block {
+    let (mut block, seed, height) = template(chain, ADDR_VERSION_SQISIGN_L1, m.addr);
+    let spent: u64 = txs
+        .iter()
+        .flat_map(|tx| &tx.inputs)
+        .map(|op| chain.get_utxo(op).unwrap().output.amount)
+        .sum();
+    let paid: u64 = txs
+        .iter()
+        .flat_map(|tx| &tx.outputs)
+        .map(|o| o.amount)
+        .sum();
+    let reward = scruple::params::BLOCK_REWARD + spent - paid;
+    block.transactions = vec![Transaction::new_coinbase(height, m.addr, reward)];
+    block.transactions.extend(txs);
+    solve(chain, &mut block, seed, pow);
+    block
+}
+
+/// Offer a malicious miner's `block` to the node, which must reject it with an error containing
+/// `reason`, remember that, refuse to build on it and be otherwise left as it was.
+fn assert_rejected(
+    chain: &mut ChainState,
+    m: &Miner,
+    what: &str,
+    block: Block,
+    reason: &str,
+    pow: &mut RandomXEngine,
+) {
+    let snapshot = |c: &ChainState| {
+        let treasury = c.drivechain_state().and_then(|s| s.treasury);
+        (
+            (c.height(), c.tip_hash(), c.best_header_hash()),
+            c.drivechain_state(),
+            treasury.map(|op| c.get_utxo(&op).unwrap()),
+            c.drivechain_history_at(c.height()).unwrap(),
+        )
+    };
+    let before = snapshot(chain);
+    let hash = block.header.block_hash();
+    match chain.add_block(block.clone(), pow) {
+        Err(ChainError::InvalidTx(e)) => assert!(e.contains(reason), "{what}: {e}"),
+        other => panic!("{what}: expected a rejection, got {other:?}"),
+    }
+    assert!(chain.is_header_invalid(&hash), "{what}");
+    match chain.add_block(block, pow) {
+        Err(ChainError::InvalidBlock(e)) => assert!(e.contains("marked invalid"), "{what}: {e}"),
+        other => panic!("{what}: expected it to stay invalid, got {other:?}"),
+    }
+    let mut child = block_with(chain, m, vec![], pow);
+    child.header.prev_hash = hash;
+    match chain.add_block(child, pow) {
+        Err(ChainError::InvalidBlock(e)) => assert!(e.contains("ancestor"), "{what}: {e}"),
+        other => panic!("{what}: expected its child to be invalid, got {other:?}"),
+    }
+    assert_eq!(snapshot(chain), before, "{what}");
+}
+
+/// Sync a new node with the active chain of `chain`. It never sees the attacks, and must end up
+/// with the same drivechain.
+fn assert_unaffected(chain: &ChainState, pow: &mut RandomXEngine) {
+    let mut fresh = ChainState::new_in_memory(chain.params);
+    for h in 1..=chain.height() {
+        fresh
+            .add_block(chain.get_block_by_height(h).unwrap(), pow)
+            .unwrap();
+    }
+    assert_eq!(fresh.tip_hash(), chain.tip_hash());
+    assert_eq!(fresh.drivechain_state(), chain.drivechain_state());
+    assert_eq!(history(&fresh), history(chain));
+}
+
+/// Mine up to h4, which has a tx creating the treasury and paying `outputs`.
+fn bootstrapped(m: &Miner, mut outputs: Vec<Output>, pow: &mut RandomXEngine) -> ChainState {
+    let mut chain = ChainState::new_in_memory(devnet());
+    for _ in 0..3 {
+        mine(&mut chain, m, pow);
+    }
+    outputs.push(Output::new_v2(initial_state().treasury_address(), 10_000));
+    let tx = spend(&chain, m, coinbase_op(1), outputs, 5_000);
+    let block = block_with(&chain, m, vec![tx], pow);
+    chain.add_block(block, pow).unwrap();
+    assert!(state(&chain).treasury.is_some());
+    chain
+}
+
+fn deposit(slot: u8, dest: u8) -> TaggedOutput {
+    TaggedKey::Deposit {
+        slot,
+        dest: [dest; 32],
+        fee: 0,
+    }
+    .output(None)
+}
+
+fn proposal(slot: u8, receiver: &Output) -> TaggedOutput {
+    TaggedOutput::withdraw(slot, &single(receiver), None)
+}
+
+/// `receiver`'s bundle as a candidate freshly included at `height`.
+fn candidate(receiver: &Output, height: u64) -> Candidate {
+    Candidate {
+        bundle: single(receiver),
+        votes: 1,
+        height,
+        bond: None,
+    }
+}
+
+#[test]
+fn state_hashes_matching_no_votes_are_rejected_after_grinding_every_combination() {
+    let mut pow = RandomXEngine::new();
+    let m = miner();
+    let receiver = |slot: usize, i: usize| Output::new_v1([(16 * slot + i) as u8; 32], 1_000);
+    let proposals: Vec<TaggedOutput> = (0..SLOTS)
+        .flat_map(|slot| (0..MAX_CANDIDATES).map(move |i| proposal(slot as u8, &receiver(slot, i))))
+        .collect();
+    let funding = proposals
+        .iter()
+        .map(|o| Output::new_v2(o.address(), PROPOSAL_BOND))
+        .collect();
+    let mut chain = bootstrapped(&m, funding, &mut pow);
+    for o in proposals {
+        chain.drivechain_register(o);
+    }
+    // Fill `slots` with 3 candidates each, one per slot and block.
+    let fill = |chain: &mut ChainState, slots: std::ops::Range<usize>, pow: &mut RandomXEngine| {
+        for i in 0..MAX_CANDIDATES {
+            for slot in slots.clone() {
+                set_vote(slot, up(&receiver(slot, i)));
+            }
+            mine(chain, &m, pow);
+        }
+        for slot in slots {
+            set_vote(slot, LocalVote::Abstain);
+            let votes: Vec<u32> = state(chain).slots[slot]
+                .candidates
+                .iter()
+                .map(|c| c.votes)
+                .collect();
+            assert_eq!(votes, [0, 0, 1]);
+        }
+    };
+    // The state after upvoting the last candidate of every slot, the last combination tried.
+    let upvoted = |base: &DrivechainState| {
+        let mut s = base.clone();
+        for c in s.slots.iter_mut().filter_map(|s| s.candidates.last_mut()) {
+            c.votes += 1;
+        }
+        s
+    };
+
+    // Two full slots are 25 combinations, enough to try many forgeries quickly.
+    fill(&mut chain, 0..2, &mut pow); // h5..=h7
+    let voted = upvoted(&state(&chain));
+    let change = |f: &dyn Fn(&mut DrivechainState)| {
+        let mut s = voted.clone();
+        f(&mut s);
+        s
+    };
+    let forgeries = [
+        (
+            "two upvotes at once",
+            change(&|s| s.slots[1].candidates[2].votes += 1),
+        ),
+        (
+            "upvotes on two rivals",
+            change(&|s| s.slots[0].candidates[0].votes += 1),
+        ),
+        (
+            "an upvote that doesn't downvote the rivals",
+            change(&|s| {
+                s.slots[0].candidates[0].votes = 1;
+                s.slots[0].candidates[2].votes = 1;
+            }),
+        ),
+        (
+            "a candidate already at the threshold",
+            change(&|s| s.slots[1].candidates[1].votes = 10),
+        ),
+        (
+            "a rival erased",
+            change(&|s| drop(s.slots[1].candidates.remove(0))),
+        ),
+        (
+            "candidates reordered",
+            change(&|s| s.slots[1].candidates.swap(0, 1)),
+        ),
+        (
+            "a candidate given a newer window",
+            change(&|s| s.slots[0].candidates[2].height += 1),
+        ),
+        (
+            "a candidate redirected",
+            change(&|s| {
+                let c = &mut s.slots[0].candidates[2];
+                c.bundle = single(&Output::new_v1([0x99; 32], 1_000));
+            }),
+        ),
+        (
+            "a balance made up",
+            change(&|s| s.slots[0].balance += 1_000_000),
+        ),
+        (
+            "coins moved between slots",
+            change(&|s| {
+                s.slots[0].balance -= 1;
+                s.slots[1].balance += 1;
+            }),
+        ),
+        ("a wiped state", initial_state()),
+    ];
+    for (what, next) in &forgeries {
+        let tx = forged_treasury_tx(&chain, &[], &[], next);
+        let block = block_with(&chain, &m, vec![tx], &mut pow);
+        assert_rejected(&mut chain, &m, what, block, "no vote combination", &mut pow);
+    }
+
+    // With every slot full a treasury tx could have cast any of 5^6 vote combinations. Nodes go
+    // through all of them for a hash that is not even of a state...
+    fill(&mut chain, 2..SLOTS, &mut pow); // h8..=h10
+    let base = state(&chain);
+    let voted = upvoted(&base);
+    let own = (base.treasury.unwrap(), base.committed_key().output(None));
+    let mut outputs = forged_treasury_tx(&chain, &[], &[], &voted).outputs;
+    outputs[0].addr_hash = [0x77; 32];
+    let tx = sign_with_k(&chain, vec![own], outputs);
+    let block = block_with(&chain, &m, vec![tx], &mut pow);
+    let reason = "no vote combination";
+    assert_rejected(&mut chain, &m, "garbage", block, reason, &mut pow);
+
+    // ...and still find the honest votes, up to the very last combination.
+    let honest = forged_treasury_tx(&chain, &[], &[], &voted);
+    let block = block_with(&chain, &m, vec![honest], &mut pow);
+    chain.add_block(block, &mut pow).unwrap(); // h11
+    assert_eq!(state(&chain).slots, voted.slots);
+    assert_unaffected(&chain, &mut pow);
+}
+
+#[test]
+fn broken_deposits_are_rejected_and_the_coins_can_still_be_deposited() {
+    let mut pow = RandomXEngine::new();
+    let m = miner();
+    let depo = deposit(1, 0xd1);
+    let bad_slot = deposit(SLOTS as u8, 0xd1);
+    // A key set of a deposit key and `K`, plus a second deposit key.
+    let double = {
+        let mut keys = vec![
+            scruple::drivechain::treasury_key().0,
+            depo.keys()[0].to_key(),
+            deposit(2, 0xd1).keys()[0].to_key(),
+        ];
+        keys.sort();
+        keys
+    };
+    let double_addr = scruple::crypto::multisig_address_hash(1, &double).unwrap();
+    let decoy = initial_state();
+    let mut chain = bootstrapped(
+        &m,
+        vec![
+            Output::new_v2(depo.address(), 1_000_000),
+            Output::new_v2(bad_slot.address(), 1_000_000),
+            Output::new_v2(double_addr, 1_000_000),
+        ],
+        &mut pow,
+    );
+    // Not the treasury: that is the first output that ever paid this address.
+    let tx = spend(
+        &chain,
+        &m,
+        coinbase_op(2),
+        vec![Output::new_v2(decoy.treasury_address(), 1_000_000)],
+        5_000,
+    );
+    chain.add_to_mempool(tx).unwrap();
+    mine(&mut chain, &m, &mut pow); // h5
+    let base = state(&chain);
+    let treasury = (base.treasury.unwrap(), base.committed_key().output(None));
+    let good = outputs_of(&chain, &depo);
+    let credit = |slot: usize, amount: u64| {
+        let mut s = base.clone();
+        s.slots[slot].balance += amount;
+        s
+    };
+
+    // Crediting the deposit wrongly, with all its coins in the treasury.
+    for (what, next) in [
+        ("credited to another slot", credit(0, 1_000_000)),
+        ("credited twice", credit(1, 2_000_000)),
+        ("credited short", credit(1, 999_999)),
+        ("not credited", base.clone()),
+    ] {
+        let tx = forged_treasury_tx(&chain, &good, &[], &next);
+        let block = block_with(&chain, &m, vec![tx], &mut pow);
+        assert_rejected(&mut chain, &m, what, block, "no vote combination", &mut pow);
+    }
+
+    let mut decoys = outputs_of(&chain, &decoy.stat_key().output(None));
+    decoys.retain(|(op, _)| *op != treasury.0);
+    assert_eq!(decoys.len(), 1);
+    let new_treasury =
+        |amount: u64| Output::new_v2(credit(1, 1_000_000).treasury_address(), amount);
+    let with_deposit = vec![treasury.clone(), good[0].clone()];
+    let pocketed = Output::new_v1(m.addr, 1_000_000);
+    let cases = [
+        (
+            "a deposit credited but kept as a fee",
+            vec![sign_with_k(
+                &chain,
+                with_deposit.clone(),
+                vec![new_treasury(10_000)],
+            )],
+            "new treasury must be",
+        ),
+        (
+            "a deposit credited but paid to the miner",
+            vec![sign_with_k(
+                &chain,
+                with_deposit,
+                vec![new_treasury(10_000), pocketed.clone()],
+            )],
+            "exactly one non-payout output",
+        ),
+        (
+            "a deposit that does not exist",
+            vec![sign_with_k(
+                &chain,
+                vec![treasury.clone()],
+                vec![new_treasury(10_000)],
+            )],
+            "no vote combination",
+        ),
+        (
+            "a deposit stolen without moving the treasury",
+            vec![sign_with_k(&chain, good.clone(), vec![pocketed.clone()])],
+            "outside the treasury tx",
+        ),
+        (
+            "a deposit stolen next to an honest-looking treasury tx",
+            vec![
+                forged_treasury_tx(&chain, &[], &[], &base),
+                sign_with_k(&chain, good.clone(), vec![pocketed]),
+            ],
+            "outside the treasury tx",
+        ),
+        (
+            "a deposit into a slot that does not exist",
+            vec![forged_treasury_tx(
+                &chain,
+                &outputs_of(&chain, &bad_slot),
+                &[],
+                &credit(1, 1_000_000),
+            )],
+            "not a deposit or a peg-out candidate",
+        ),
+        (
+            "a decoy treasury as a deposit",
+            vec![forged_treasury_tx(
+                &chain,
+                &decoys,
+                &[],
+                &credit(1, 1_000_000),
+            )],
+            "not a deposit or a peg-out candidate",
+        ),
+    ];
+    for (what, txs, reason) in cases {
+        let block = block_with(&chain, &m, txs, &mut pow);
+        assert_rejected(&mut chain, &m, what, block, reason, &mut pow);
+    }
+
+    // An ordinary coin as a deposit.
+    let coin = coinbase_op(3);
+    let coin_utxo = chain.get_utxo(&coin).unwrap();
+    let mut tx = Transaction {
+        coinbase_height: None,
+        inputs: vec![coin, treasury.0],
+        outputs: vec![Output::new_v2(
+            credit(1, coin_utxo.output.amount).treasury_address(),
+            10_000 + coin_utxo.output.amount,
+        )],
+        auth: Vec::new(),
+    };
+    assert!(tx.inputs[0] < tx.inputs[1]);
+    let sighash = tx.sighash(&[coin_utxo, chain.get_utxo(&treasury.0).unwrap()]);
+    tx.auth = vec![
+        TxAuth::single_sig(m.pk, sign_message(&m.sk, &sighash).unwrap()),
+        treasury.1.sign_auth(&sighash).unwrap(),
+    ];
+    let block = block_with(&chain, &m, vec![tx], &mut pow);
+    assert_rejected(
+        &mut chain,
+        &m,
+        "an ordinary coin as a deposit",
+        block,
+        "not a deposit or a peg-out candidate",
+        &mut pow,
+    );
+
+    // Two deposit keys in one output, ambiguous between two slots.
+    let (double_op, double_utxo) = chain.utxos_for_addresses(&[double_addr]).remove(0);
+    let mut spent = vec![
+        (treasury.0, chain.get_utxo(&treasury.0).unwrap()),
+        (double_op, double_utxo),
+    ];
+    spent.sort_by_key(|(op, _)| *op);
+    let mut tx = Transaction {
+        coinbase_height: None,
+        inputs: spent.iter().map(|(op, _)| *op).collect(),
+        outputs: vec![new_treasury(1_010_000)],
+        auth: Vec::new(),
+    };
+    let spent: Vec<_> = spent.into_iter().map(|(_, u)| u).collect();
+    let sighash = tx.sighash(&spent);
+    let (k, k_sk) = scruple::drivechain::treasury_key();
+    let k_idx = double.iter().position(|p| p == k).unwrap() as u8;
+    let sig = sign_message(k_sk, &sighash).unwrap();
+    tx.auth = vec![
+        TxAuth::multisig(1, double, vec![(k_idx, sig)]),
+        treasury.1.sign_auth(&sighash).unwrap(),
+    ];
+    tx.auth.sort_by_key(|a| (a.addr_version(), a.addr_hash()));
+    let block = block_with(&chain, &m, vec![tx], &mut pow);
+    assert_rejected(
+        &mut chain,
+        &m,
+        "an output with two deposit keys",
+        block,
+        "not a deposit or a peg-out candidate",
+        &mut pow,
+    );
+
+    // The drivechain rules hold for this one, but its signature is of another tx.
+    let mut tx = forged_treasury_tx(&chain, &good, &[], &credit(1, 1_000_000));
+    tx.auth = forged_treasury_tx(&chain, &good, &[], &base).auth;
+    let block = block_with(&chain, &m, vec![tx], &mut pow);
+    assert_rejected(
+        &mut chain,
+        &m,
+        "a deposit with a bad signature",
+        block,
+        "verification failed",
+        &mut pow,
+    );
+
+    // After all that, an honest miner includes the deposit.
+    chain.drivechain_register(depo);
+    mine(&mut chain, &m, &mut pow); // h6
+    assert_eq!(state(&chain).slots, credit(1, 1_000_000).slots);
+
+    // And it can't be included again.
+    let replay = chain.get_block_by_height(6).unwrap().transactions[1].clone();
+    let (mut block, seed, height) = template(&chain, ADDR_VERSION_SQISIGN_L1, m.addr);
+    block.transactions = vec![
+        Transaction::new_coinbase(height, m.addr, scruple::params::BLOCK_REWARD),
+        replay,
+    ];
+    solve(&chain, &mut block, seed, &mut pow);
+    assert_rejected(
+        &mut chain,
+        &m,
+        "a replayed treasury tx",
+        block,
+        "already-spent",
+        &mut pow,
+    );
+    mine(&mut chain, &m, &mut pow);
+    assert_unaffected(&chain, &mut pow);
+}
+
+#[test]
+fn broken_peg_out_candidates_are_rejected_and_do_not_disturb_the_live_ones() {
+    let mut pow = RandomXEngine::new();
+    let m = miner();
+    let live: Vec<Output> = (1..=3u8)
+        .map(|b| Output::new_v1([b; 32], 1_000 + u64::from(b)))
+        .collect();
+    let fresh = Output::new_v1([0xf1; 32], 5_000);
+    let other = Output::new_v1([0xf2; 32], 5_000);
+    let cheap = Output::new_v1([0xf3; 32], 5_000);
+    let mut funding: Vec<Output> = live
+        .iter()
+        // The first one is funded twice, to try to include it again while live.
+        .chain([&live[0], &fresh, &other])
+        .flat_map(|r| [proposal(0, r), proposal(1, r)])
+        .map(|o| Output::new_v2(o.address(), PROPOSAL_BOND))
+        .collect();
+    funding.push(Output::new_v2(
+        proposal(1, &cheap).address(),
+        PROPOSAL_BOND - 1,
+    ));
+    let mut chain = bootstrapped(&m, funding, &mut pow);
+    for r in &live {
+        chain.drivechain_register(proposal(0, r));
+    }
+    // Slot 0 gets full (h5..=h7), slot 1 only has the first one (h8).
+    for r in &live {
+        set_vote(0, up(r));
+        mine(&mut chain, &m, &mut pow);
+    }
+    set_vote(0, LocalVote::Abstain);
+    chain.drivechain_register(proposal(1, &live[0]));
+    set_vote(1, up(&live[0]));
+    mine(&mut chain, &m, &mut pow);
+    set_vote(1, LocalVote::Abstain);
+    let base = state(&chain);
+    let counts: Vec<usize> = base.slots.iter().map(|s| s.candidates.len()).collect();
+    assert_eq!(counts, [3, 1, 0, 0, 0, 0]);
+
+    let height = chain.height() + 1;
+    // The state after including `new` in `slot`, with its first vote and its bonds.
+    let include = |slot: usize, new: &[&Output], bonds: u64| {
+        let mut s = base.clone();
+        for c in s.slots[slot].candidates.iter_mut() {
+            c.votes = c.votes.saturating_sub(1);
+        }
+        for r in new {
+            s.slots[slot].candidates.push(candidate(r, height));
+        }
+        s.slots[slot].balance += bonds;
+        s
+    };
+    let funded = |slot: u8, r: &Output| outputs_of(&chain, &proposal(slot, r))[0].clone();
+    let good = include(1, &[&fresh], PROPOSAL_BOND);
+    let change = |f: &dyn Fn(&mut DrivechainState)| {
+        let mut s = good.clone();
+        f(&mut s);
+        s
+    };
+    let input = [funded(1, &fresh)];
+    let grind = "no vote combination";
+    type Case<'a> = (
+        &'a str,
+        Vec<(OutPoint, TaggedOutput)>,
+        DrivechainState,
+        &'a str,
+    );
+    let cases: Vec<Case> = vec![
+        (
+            "a candidate below the bond",
+            vec![funded(1, &cheap)],
+            include(1, &[&cheap], PROPOSAL_BOND - 1),
+            "below the 100000-grain bond",
+        ),
+        (
+            "a fourth candidate in a slot",
+            vec![funded(0, &fresh)],
+            include(0, &[&fresh], PROPOSAL_BOND),
+            "no room",
+        ),
+        (
+            "a candidate that is already live",
+            vec![funded(1, &live[0])],
+            include(1, &[&live[0]], PROPOSAL_BOND),
+            "already live",
+        ),
+        (
+            "two new candidates in one slot",
+            vec![funded(1, &fresh), funded(1, &other)],
+            include(1, &[&fresh, &other], 2 * PROPOSAL_BOND),
+            "several new candidates",
+        ),
+        (
+            "a candidate that starts with extra votes",
+            input.to_vec(),
+            change(&|s| s.slots[1].candidates[1].votes = 9),
+            grind,
+        ),
+        (
+            "a candidate that doesn't downvote its rival",
+            input.to_vec(),
+            change(&|s| s.slots[1].candidates[0].votes = 1),
+            grind,
+        ),
+        (
+            "a candidate with a window from the future",
+            input.to_vec(),
+            change(&|s| s.slots[1].candidates[1].height += 100),
+            grind,
+        ),
+        (
+            "a candidate paying more than its output says",
+            input.to_vec(),
+            change(&|s| {
+                let r = Output::new_v1(fresh.addr_hash, fresh.amount + 1);
+                s.slots[1].candidates[1].bundle = single(&r);
+            }),
+            grind,
+        ),
+        (
+            "a candidate put in another slot",
+            input.to_vec(),
+            {
+                let mut s = include(2, &[&fresh], PROPOSAL_BOND);
+                s.slots[1] = base.slots[1].clone();
+                s
+            },
+            grind,
+        ),
+        (
+            "a candidate with its output spent but ignored",
+            input.to_vec(),
+            {
+                let mut s = base.clone();
+                s.slots[1].balance += PROPOSAL_BOND;
+                s
+            },
+            grind,
+        ),
+        (
+            "a bond not credited to the slot",
+            input.to_vec(),
+            include(1, &[&fresh], 0),
+            grind,
+        ),
+        (
+            "a candidate without an output proposing it",
+            vec![],
+            include(1, &[&fresh], 0),
+            grind,
+        ),
+    ];
+    let blocks: Vec<(&str, Block, &str)> = cases
+        .into_iter()
+        .map(|(what, inputs, next, reason)| {
+            let tx = forged_treasury_tx(&chain, &inputs, &[], &next);
+            (what, block_with(&chain, &m, vec![tx], &mut pow), reason)
+        })
+        .collect();
+    for (what, block, reason) in blocks {
+        assert_rejected(&mut chain, &m, what, block, reason, &mut pow);
+    }
+
+    // The proposal is still there for an honest miner that votes for it.
+    chain.drivechain_register(proposal(1, &fresh));
+    set_vote(1, up(&fresh));
+    mine(&mut chain, &m, &mut pow);
+    assert_eq!(state(&chain).slots, good.slots);
+    assert_unaffected(&chain, &mut pow);
+}
+
+#[test]
+fn invalid_and_duplicated_payouts_are_rejected_and_the_peg_out_is_paid_once() {
+    let mut pow = RandomXEngine::new();
+    let mut chain = ChainState::new_in_memory(devnet());
+    let m = miner();
+    let receiver = approved_peg_out(&mut chain, &m, &mut pow); // h16
+    let id = single(&receiver).id();
+    let thief = Output::new_v1([0x99; 32], receiver.amount);
+
+    // h17 is the block that approves it and must pay it in its treasury tx, if it has one.
+    let voted = state(&chain);
+    let mut paid = voted.clone();
+    paid.slots[2].candidates.clear();
+    paid.slots[2].balance -= receiver.amount;
+    let mut paid_twice = paid.clone();
+    paid_twice.slots[2].balance -= receiver.amount;
+    let halves = [
+        Output::new_v1(receiver.addr_hash, receiver.amount / 2),
+        Output::new_v1(receiver.addr_hash, receiver.amount / 2),
+    ];
+    let as_v2 = Output::new_v2(receiver.addr_hash, receiver.amount);
+    let once = [receiver.clone()];
+    let twice = [receiver.clone(), receiver.clone()];
+    let extra = "exactly one non-payout output";
+    let cases: Vec<(&str, &[Output], &DrivechainState, &str)> = vec![
+        ("not paid, as if not approved", &[], &voted, "not paid"),
+        ("debited but not paid", &[], &paid, "not paid"),
+        (
+            "paid to someone else",
+            std::slice::from_ref(&thief),
+            &paid,
+            "not paid",
+        ),
+        (
+            "paid to another address version",
+            std::slice::from_ref(&as_v2),
+            &paid,
+            "not paid",
+        ),
+        ("paid in two halves", &halves, &paid, "not paid"),
+        ("paid twice, debited once", &twice, &paid, extra),
+        ("paid twice, debited twice", &twice, &paid_twice, extra),
+        ("paid but not debited", &once, &voted, "no vote combination"),
+        (
+            "paid once, debited twice",
+            &once,
+            &paid_twice,
+            "no vote combination",
+        ),
+    ];
+    for (what, payouts, next, reason) in cases {
+        let tx = forged_treasury_tx(&chain, &[], payouts, next);
+        let block = block_with(&chain, &m, vec![tx], &mut pow);
+        assert_rejected(&mut chain, &m, what, block, reason, &mut pow);
+    }
+    let with_thief = [receiver.clone(), thief.clone()];
+    let tx = forged_treasury_tx(&chain, &[], &with_thief, &paid_twice);
+    let block = block_with(&chain, &m, vec![tx], &mut pow);
+    assert_rejected(
+        &mut chain,
+        &m,
+        "paid along with an unapproved one",
+        block,
+        extra,
+        &mut pow,
+    );
+
+    // An honest block pays it.
+    assert!(chain.utxos_for_addresses(&[receiver.addr_hash]).is_empty());
+    mine(&mut chain, &m, &mut pow); // h17
+    assert_eq!(state(&chain).slots, paid.slots);
+
+    // Now that nothing is owed, nobody can pay it again, or anything else.
+    let base = state(&chain);
+    for (what, next) in [
+        ("paid again, debited", {
+            let mut s = base.clone();
+            s.slots[2].balance -= receiver.amount;
+            s
+        }),
+        ("paid again, not debited", base.clone()),
+    ] {
+        let tx = forged_treasury_tx(&chain, &[], &once, &next);
+        let block = block_with(&chain, &m, vec![tx], &mut pow);
+        assert_rejected(&mut chain, &m, what, block, extra, &mut pow);
+    }
+    for _ in 0..3 {
+        mine(&mut chain, &m, &mut pow);
+    }
+    let got = chain.utxos_for_addresses(&[receiver.addr_hash, thief.addr_hash]);
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].1.output, receiver);
+    let payouts: Vec<(u64, Hash32)> = (0..)
+        .zip(history(&chain))
+        .flat_map(|(h, b)| b.events.into_iter().map(move |e| (h, e.kind)))
+        .filter_map(|(h, k)| match k {
+            EventKind::Paid { bundle, .. } => Some((h, bundle.id())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(payouts, [(17, id)]);
+    assert_unaffected(&chain, &mut pow);
+}
+
+#[test]
+fn unapproved_and_unaffordable_peg_outs_are_not_paid() {
+    let mut pow = RandomXEngine::new();
+    let m = miner();
+    // Slot 0 gets nothing but the bond, slot 1 has plenty of coins of its own.
+    let greedy = Output::new_v1([0xee; 32], PROPOSAL_BOND + 1);
+    let mut chain = bootstrapped(
+        &m,
+        vec![
+            Output::new_v2(proposal(0, &greedy).address(), PROPOSAL_BOND),
+            Output::new_v2(deposit(1, 0xd1).address(), 50_000_000),
+        ],
+        &mut pow,
+    );
+    chain.drivechain_register(proposal(0, &greedy));
+    chain.drivechain_register(deposit(1, 0xd1));
+    set_vote(0, up(&greedy));
+    while chain.height() < 13 {
+        mine(&mut chain, &m, &mut pow); // included at h5
+    }
+
+    // Paying it out of the coins of slot 1, or leaving slot 0 as if it had been paid.
+    let try_to_pay = |chain: &mut ChainState, pow: &mut RandomXEngine, votes: u32| {
+        let base = state(chain);
+        assert_eq!(base.slots[0].candidates[0].votes, votes);
+        assert_eq!(base.slots[0].balance, PROPOSAL_BOND);
+        let mut from_rival = base.clone();
+        from_rival.slots[0].candidates.clear();
+        from_rival.slots[1].balance -= greedy.amount;
+        let mut overdrawn = base.clone();
+        overdrawn.slots[0].candidates.clear();
+        overdrawn.slots[0].balance = 0;
+        for (what, next) in [("from slot 1", from_rival), ("overdrawn", overdrawn)] {
+            let payout = std::slice::from_ref(&greedy);
+            let tx = forged_treasury_tx(chain, &[], payout, &next);
+            let block = block_with(chain, &m, vec![tx], pow);
+            let reason = "exactly one non-payout output";
+            assert_rejected(chain, &m, what, block, reason, pow);
+        }
+    };
+    try_to_pay(&mut chain, &mut pow, 9); // one vote short
+    mine(&mut chain, &m, &mut pow); // h14
+    try_to_pay(&mut chain, &mut pow, 10); // enough votes, not enough balance
+
+    // Without the balance it just waits, until its window is over at h25.
+    set_vote(0, LocalVote::Abstain);
+    while chain.height() < 24 {
+        mine(&mut chain, &m, &mut pow);
+    }
+    try_to_pay(&mut chain, &mut pow, 10);
+    mine(&mut chain, &m, &mut pow); // h25
+    let st = state(&chain);
+    assert!(st.slots[0].candidates.is_empty() && st.owed.is_empty());
+    assert_eq!(st.slots[0].balance, PROPOSAL_BOND);
+    assert_eq!(st.slots[1].balance, 50_000_000);
+    assert!(chain.utxos_for_addresses(&[greedy.addr_hash]).is_empty());
+    assert_unaffected(&chain, &mut pow);
+}
+
+#[test]
+fn a_heavier_branch_with_a_broken_treasury_tx_does_not_reorg_the_honest_chain() {
+    let mut pow = RandomXEngine::new();
+    let m = miner();
+    let depo = deposit(1, 0xd1);
+    let funding = vec![Output::new_v2(depo.address(), 1_000_000)];
+    let mut chain = bootstrapped(&m, funding, &mut pow); // h4
+    mine(&mut chain, &m, &mut pow); // h5
+
+    // The attacker's branch forks after h5. Its first block, h6, credits the deposit twice, and two
+    // more are mined on top of it.
+    let mut forged = state(&chain);
+    forged.slots[1].balance += 2_000_000;
+    let input = outputs_of(&chain, &depo);
+    let tx = forged_treasury_tx(&chain, &input, &[], &forged);
+    let mut branch = vec![block_with(&chain, &m, vec![tx], &mut pow)];
+
+    // The honest chain gets one more block, which includes the deposit properly.
+    chain.drivechain_register(depo);
+    mine(&mut chain, &m, &mut pow); // h6
+    let (honest_tip, honest_state) = (chain.tip_hash(), state(&chain));
+    assert_eq!(honest_state.slots[1].balance, 1_000_000);
+
+    // No node would give the attacker templates on top of an invalid block, so take empty ones
+    // from a chain at the same height (with the same difficulty and seed) and move them. They pay
+    // someone else, or they would be the honest blocks.
+    let mut parallel = ChainState::new_in_memory(chain.params);
+    for h in 1..=5 {
+        let block = chain.get_block_by_height(h).unwrap();
+        parallel.add_block(block, &mut pow).unwrap();
+    }
+    for _ in 7..=8 {
+        mine_to(&mut parallel, ADDR_VERSION_SQISIGN_L1, [0xbb; 32], &mut pow);
+        let (mut block, seed, _) = template(&parallel, ADDR_VERSION_SQISIGN_L1, [0xbb; 32]);
+        block.header.prev_hash = branch.last().unwrap().header.block_hash();
+        solve(&parallel, &mut block, seed, &mut pow);
+        branch.push(block);
+    }
+
+    // Headers can't show what is wrong, so the node follows them and stages the first bodies
+    // without validating them.
+    for b in &branch {
+        chain.add_header(b.header.clone(), &mut pow).unwrap();
+    }
+    assert_eq!(
+        chain.best_header_hash(),
+        branch[2].header.block_hash(),
+        "the attacker's headers have more work"
+    );
+    assert_eq!(
+        chain.add_block(branch[0].clone(), &mut pow).unwrap(),
+        (6, false)
+    );
+
+    // The body that makes the branch heavier triggers the reorg, which fails half way.
+    match chain.add_block(branch[1].clone(), &mut pow) {
+        Err(ChainError::InvalidTx(e)) => assert!(e.contains("no vote combination"), "{e}"),
+        other => panic!("expected the reorg to fail, got {other:?}"),
+    }
+    assert!(chain.is_header_invalid(&branch[0].header.block_hash()));
+    for b in &branch {
+        assert!(chain.add_block(b.clone(), &mut pow).is_err());
+    }
+    assert_eq!(chain.tip_hash(), honest_tip);
+    assert_eq!(chain.best_header_hash(), honest_tip);
+    assert_eq!(state(&chain), honest_state);
+    assert_eq!(event_list(&chain), [(6, 1, "deposit")]);
+
+    mine(&mut chain, &m, &mut pow); // h7
+    assert_eq!(state(&chain), honest_state);
+    assert_unaffected(&chain, &mut pow);
+}
+
+#[test]
+fn fees_go_to_the_miner_that_includes_the_deposit_or_pays_the_peg_out() {
+    let mut pow = RandomXEngine::new();
+    let m = miner();
+    let depo = |fee: u64| {
+        TaggedKey::Deposit {
+            slot: 1,
+            dest: [0xd1; 32],
+            fee,
+        }
+        .output(None)
+    };
+    // 70,000 grains leave the slot, of which the first receiver gets 900 less.
+    let receivers = [
+        Output::new_v1([0xe1; 32], 40_000),
+        Output::new_v1([0xe2; 32], 30_000),
+    ];
+    let bundle =
+        Bundle::with_fees(vec![(receivers[0].clone(), 900), (receivers[1].clone(), 0)]).unwrap();
+    let candidate = TaggedOutput::withdraw(1, &bundle, None);
+    let mut chain = bootstrapped(
+        &m,
+        vec![
+            Output::new_v2(depo(700).address(), 1_000_000),
+            // Its fee takes it all.
+            Output::new_v2(depo(6_000).address(), 6_000),
+            Output::new_v2(candidate.address(), PROPOSAL_BOND),
+        ],
+        &mut pow,
+    );
+    let earned = |chain: &ChainState| {
+        let block = chain.get_block_by_height(chain.height()).unwrap();
+        block.transactions[0].outputs[0].amount - scruple::params::BLOCK_REWARD
+    };
+    // The same treasury tx leaving `amount` in the treasury, whatever it should be.
+    let with_treasury = |chain: &ChainState, inputs: &[_], payouts: &[Output], next: &_, amount| {
+        let st = state(chain);
+        let mut all: Vec<(OutPoint, TaggedOutput)> = inputs.to_vec();
+        all.push((st.treasury.unwrap(), st.committed_key().output(None)));
+        let mut outputs = payouts.to_vec();
+        let next: &DrivechainState = next;
+        outputs.push(Output::new_v2(next.treasury_address(), amount));
+        sign_with_k(chain, all, outputs)
+    };
+
+    // Miners can't take another fee than the depositor's, nor credit another amount.
+    let base = state(&chain);
+    let credit = |amount: u64| {
+        let mut s = base.clone();
+        s.slots[1].balance += amount;
+        s
+    };
+    let input = outputs_of(&chain, &depo(700));
+    let amount = "new treasury must be";
+    for (what, credited, treasury, reason) in [
+        ("fee too big", 999_300, 10_000 + 999_299, amount),
+        (
+            "bigger fee, credited less",
+            900_000,
+            10_000 + 900_000,
+            amount,
+        ),
+        ("fee not taken", 999_300, 10_000 + 1_000_000, amount),
+        ("fee waived", 1_000_000, 10_000 + 1_000_000, amount),
+        (
+            "fee credited",
+            1_000_000,
+            10_000 + 999_300,
+            "no vote combination",
+        ),
+    ] {
+        let tx = with_treasury(&chain, &input, &[], &credit(credited), treasury);
+        let block = block_with(&chain, &m, vec![tx], &mut pow);
+        assert_rejected(&mut chain, &m, what, block, reason, &mut pow);
+    }
+    let input = outputs_of(&chain, &depo(6_000));
+    let tx = with_treasury(&chain, &input, &[], &base, 10_000);
+    let block = block_with(&chain, &m, vec![tx], &mut pow);
+    let reason = "does not cover its fee";
+    assert_rejected(&mut chain, &m, "all fee", block, reason, &mut pow);
+
+    // An honest miner gets exactly the fee, and leaves the deposit that is all fee alone.
+    for o in [depo(700), depo(6_000), candidate] {
+        chain.drivechain_register(o);
+    }
+    set_vote(1, LocalVote::Up(bundle.id()));
+    mine(&mut chain, &m, &mut pow); // h5
+    assert_eq!(earned(&chain), 700);
+    assert_eq!(state(&chain).slots[1].balance, 999_300 + PROPOSAL_BOND);
+    assert_eq!(chain.drivechain_pending().unwrap().len(), 1);
+    let deposited = history(&chain)[5].events.iter().find_map(|e| match e.kind {
+        EventKind::Deposit { amount, fee, .. } => Some((amount, fee)),
+        _ => None,
+    });
+    assert_eq!(deposited, Some((999_300, 700)));
+    while chain.height() < 14 {
+        mine(&mut chain, &m, &mut pow);
+        assert_eq!(earned(&chain), 0, "voting earns nothing");
+    }
+    set_vote(1, LocalVote::Abstain);
+
+    // h15 has to pay it: each receiver its amount minus its fee, and only the fee to the miner.
+    let base = state(&chain);
+    assert_eq!(base.slots[1].candidates[0].votes, 10);
+    let mut next = base.clone();
+    next.slots[1].candidates.clear();
+    next.slots[1].balance -= 70_000;
+    let before = chain
+        .get_utxo(&base.treasury.unwrap())
+        .unwrap()
+        .output
+        .amount;
+    let net = Output::new_v1(receivers[0].addr_hash, 39_100);
+    let less = Output::new_v1(receivers[0].addr_hash, 39_000);
+    let other = receivers[1].clone();
+    let honest = [net.clone(), other.clone()];
+    let unpaid = "not paid";
+    let cases: [(&str, [Output; 2], u64, &str); 4] = [
+        (
+            "the receiver pays no fee",
+            [receivers[0].clone(), other.clone()],
+            70_000,
+            unpaid,
+        ),
+        ("the receiver pays more", [less, other], 70_000, unpaid),
+        ("the slot pays more", honest.clone(), 70_100, amount),
+        ("the fee stays in the treasury", honest, 69_100, amount),
+    ];
+    for (what, payouts, taken, reason) in cases {
+        let tx = with_treasury(&chain, &[], &payouts, &next, before - taken);
+        let block = block_with(&chain, &m, vec![tx], &mut pow);
+        assert_rejected(&mut chain, &m, what, block, reason, &mut pow);
+    }
+    mine(&mut chain, &m, &mut pow); // h15
+    assert_eq!(earned(&chain), 900);
+    assert_eq!(state(&chain).slots, next.slots);
+    for r in [&net, &receivers[1]] {
+        let paid = chain.utxos_for_addresses(&[r.addr_hash]);
+        assert_eq!(paid.len(), 1);
+        assert_eq!(paid[0].1.output, *r);
+    }
+    let treasury = chain.get_utxo(&state(&chain).treasury.unwrap()).unwrap();
+    assert_eq!(treasury.output.amount, before - 70_000);
+    assert_unaffected(&chain, &mut pow);
+}
+
+#[test]
+fn a_flood_of_deposits_does_not_stall_votes_or_the_treasury() {
+    let mut pow = RandomXEngine::new();
+    let m = miner();
+    // More deposits than a tx can have inputs. They all pay the same address, so that the test
+    // signs little: with different ones they would run out of bytes instead.
+    const FLOOD: usize = MAX_TX_IO + 76;
+    let flood = deposit(1, 0xd1);
+    let deposits = |n: usize| vec![Output::new_v2(flood.address(), 5_000); n];
+    let mut chain = bootstrapped(&m, deposits(FLOOD / 2), &mut pow); // h4
+    let receiver = Output::new_v1([0xee; 32], 1_000);
+    // The proposal is funded after the first half of the flood.
+    let mut outputs = deposits(FLOOD / 2);
+    outputs.push(Output::new_v2(
+        proposal(0, &receiver).address(),
+        PROPOSAL_BOND,
+    ));
+    // So is a deposit to another slot, which pays a fee.
+    let paying = TaggedKey::Deposit {
+        slot: 2,
+        dest: [0xd2; 32],
+        fee: 500,
+    }
+    .output(None);
+    outputs.push(Output::new_v2(paying.address(), 50_000));
+    let tx = spend(&chain, &m, coinbase_op(2), outputs, 5_000);
+    let block = block_with(&chain, &m, vec![tx], &mut pow);
+    chain.add_block(block, &mut pow).unwrap(); // h5
+    chain.drivechain_register(flood);
+    chain.drivechain_register(proposal(0, &receiver));
+    chain.drivechain_register(paying);
+    assert_eq!(chain.drivechain_pending().unwrap().len(), FLOOD + 2);
+
+    // The next block takes the voted proposal, the deposit with a fee and, of the others, as many
+    // as fit, the oldest ones.
+    set_vote(0, up(&receiver));
+    mine(&mut chain, &m, &mut pow); // h6
+    let st = state(&chain);
+    assert_eq!(st.slots[0].candidates[0].votes, 1);
+    assert_eq!(st.slots[2].balance, 49_500);
+    let fit = MAX_TX_IO - 3; // besides the treasury, the proposal and the one with a fee
+    assert_eq!(st.slots[1].balance, fit as u64 * 5_000);
+    let left = chain.drivechain_pending().unwrap();
+    assert_eq!(left.len(), FLOOD - fit);
+    assert!(left.iter().all(|p| p.outpoint.height == 5));
+
+    // The one after takes the rest, and still votes.
+    mine(&mut chain, &m, &mut pow); // h7
+    let st = state(&chain);
+    assert_eq!(st.slots[0].candidates[0].votes, 2);
+    assert_eq!(st.slots[1].balance, FLOOD as u64 * 5_000);
+    assert!(chain.drivechain_pending().unwrap().is_empty());
 }

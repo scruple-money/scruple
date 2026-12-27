@@ -450,6 +450,10 @@ enum DrivechainAction {
         /// 64-char hex sidechain destination the deposit is credited to
         #[arg(long)]
         dest: String,
+        /// Grains taken from the deposit for the miner that includes it. Miners prefer the deposits
+        /// that pay more. It is part of the address, so it can't be changed later
+        #[arg(long, default_value_t = 0)]
+        fee: u64,
         /// Don't let a wallet key take the deposit back before it is added to the drivechain state
         #[arg(long)]
         no_refund: bool,
@@ -461,8 +465,9 @@ enum DrivechainAction {
         /// Sidechain slot (0-5)
         #[arg(long)]
         slot: u8,
-        /// A receiver of the bundle as `ADDRESS:GRAINS`, repeatable (up to 13); the whole bundle
-        /// is voted on and paid together
+        /// A receiver of the bundle as `ADDRESS:GRAINS` or `ADDRESS:GRAINS-FEE`, repeatable (up to
+        /// 13); the whole bundle is voted on and paid together. The fee is taken from the grains
+        /// for the miner that pays the bundle once approved
         #[arg(long = "pay", required = true, value_parser = parse_pay_spec)]
         receivers: Vec<serde_json::Value>,
         /// Don't let a wallet key take the bond back before it is added to the drivechain state
@@ -1051,11 +1056,23 @@ fn parse_pay_spec(spec: &str) -> Result<serde_json::Value, String> {
     // The address may itself contain a ':' (legacy `xsl1:<hex>` addresses).
     let (receiver, amount) = spec
         .rsplit_once(':')
-        .ok_or_else(|| format!("receiver {spec:?} must be ADDRESS:GRAINS"))?;
+        .ok_or_else(|| format!("receiver {spec:?} must be ADDRESS:GRAINS or ADDRESS:GRAINS-FEE"))?;
+    let (amount, fee) = amount.split_once('-').unwrap_or((amount, "0"));
     let amount: u64 = amount
         .parse()
         .map_err(|_| format!("bad amount in receiver {spec:?}"))?;
-    Ok(serde_json::json!({ "receiver": receiver, "amount": amount }))
+    let fee: u64 = fee
+        .parse()
+        .map_err(|_| format!("bad fee in receiver {spec:?}"))?;
+    Ok(serde_json::json!({ "receiver": receiver, "amount": amount, "fee": fee }))
+}
+
+/// ` (minus F of miner fee)`, or nothing without a fee.
+fn minus_fee(fee: &serde_json::Value) -> String {
+    match fee.as_u64() {
+        None | Some(0) => String::new(),
+        Some(f) => format!(" (minus {f} of miner fee)"),
+    }
 }
 
 /// Print a bundle from `drivechain_info`, indented, after a header line.
@@ -1067,8 +1084,9 @@ fn print_drivechain_bundle(header: &str, b: &serde_json::Value) {
     );
     for r in b["receivers"].as_array().into_iter().flatten() {
         println!(
-            "      {} grains -> {}",
+            "      {} grains{} -> {}",
             r["amount"],
+            minus_fee(&r["fee"]),
             r["receiver"].as_str().unwrap_or_default()
         );
     }
@@ -1140,7 +1158,17 @@ fn print_drivechain_history(v: &serde_json::Value) {
     for e in v["events"].as_array().into_iter().flatten() {
         let bundle = || format!("bundle {}", s(&e["bundle"]));
         let what = match e["kind"].as_str().unwrap_or_default() {
-            "deposit" => format!("deposit of {} grains to {}", e["amount"], s(&e["dest"])),
+            "deposit" => {
+                let fee = match e["fee"].as_u64() {
+                    None | Some(0) => String::new(),
+                    Some(f) => format!(" (after {f} of miner fee)"),
+                };
+                format!(
+                    "deposit of {} grains{fee} to {}",
+                    e["amount"],
+                    s(&e["dest"])
+                )
+            }
             "proposed" => format!(
                 "proposed {} paying {} grains, deadline at height {}",
                 bundle(),
@@ -3039,6 +3067,7 @@ fn run() -> Result<(), String> {
                 DrivechainAction::Deposit {
                     slot,
                     dest,
+                    fee,
                     no_refund,
                     wallet,
                 } => {
@@ -3048,7 +3077,12 @@ fn run() -> Result<(), String> {
                         .transpose()?;
                     let v = call(
                         "drivechain_deposit",
-                        serde_json::json!({ "slot": slot, "dest": dest, "refund_key": refund_key }),
+                        serde_json::json!({
+                            "slot": slot,
+                            "dest": dest,
+                            "fee": fee,
+                            "refund_key": refund_key,
+                        }),
                     )?;
                     println!(
                         "deposit address: {}",
@@ -3058,6 +3092,9 @@ fn run() -> Result<(), String> {
                     println!(
                         "Send the deposit amount to this address (`scruple send`); it is added to the drivechain state, in slot {slot}, once confirmed and announced."
                     );
+                    if fee > 0 {
+                        println!("It must be more than the miner fee of {fee} grains, which is taken from it.");
+                    }
                     print_drivechain_commands(&v, &conn, &wallet_path);
                 }
                 DrivechainAction::Propose {

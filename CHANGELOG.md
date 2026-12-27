@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - **Drivechain history:** nodes record what every block did to each drivechain slot since genesis (deposits, peg-out proposals, approvals, payouts, drops, refunds and votes) and serve it with the `drivechain_block`, `drivechain_history`, `drivechain_pegouts` and `drivechain_votes` RPCs and `scruple drivechain history | pegouts`. See `docs/drivechain-api.md`. Existing databases are indexed once at startup; pruned ones must be resynced.
+- **Drivechain miner fees:** deposits and peg-out receivers can offer a fee to the miner that includes the deposit or pays the peg-out (`fee` in `drivechain_deposit` and `drivechain_propose`, `--fee` and `--pay ADDR:GRAINS-FEE` in the CLI). It is committed to in the address and taken from their own amount. Deposits, bundles and states without fees don't change, but nodes that predate this reject blocks that collect one, so all drivechain nodes must upgrade. Templates include deposits by fee rate, in competition with the mempool, and those without a fee only if there is space left in the block and the treasury tx.
+- `drivechain_history::SlotBlock::payouts` now has the fee of each payout next to its receiver.
+
+### Fixed
+- **Drivechain deposit floods:** miners include only as many deposits per block as fit in the treasury tx, after the proposals they vote for. Before, a few hundred announced deposits made it exceed the tx size limit and templates left it out entirely, stalling votes and payouts.
 
 ## [0.1.1] - 2026-12-22
 

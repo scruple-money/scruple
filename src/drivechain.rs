@@ -12,6 +12,9 @@
 //!   `MAX_BUNDLE` receivers, one `DC_W` key each, that are voted on and paid together. Spending a
 //!   tagged output anywhere else is invalid, except by its creator signing with `refund`.
 //! - Its outputs are exactly the new treasury plus the payouts of the approved peg-outs.
+//! - Deposits and peg-out receivers may each offer a miner fee, committed to in their tagged key
+//!   and taken from their own amount. The treasury tx leaves out exactly the fees of what it
+//!   includes and pays, so they go to the miner like those of any other tx.
 //! - No transaction may pay the plain `K` address. A tx spending tagged outputs to plain `K` is
 //!   an "announcement": never valid in a block, it is relayed only so that every miner learns
 //!   the tagged keys from its auth and can include those outputs in its own treasury tx,
@@ -29,6 +32,8 @@
 //!   `owed`) and ends by kicking the hopeless ones. The next treasury tx must pay everything
 //!   `owed`.
 
+use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::sync::OnceLock;
 
 use zeroize::Zeroizing;
@@ -36,11 +41,12 @@ use zeroize::Zeroizing;
 use crate::codec::{CodecError, CodecResult, Decoder, Encoder};
 use crate::crypto::{
     address_hash_from_pubkey, blake3_domain, generate_keypair_from_seed, multisig_address_hash,
-    sign_message, Hash32, PK_LEN,
+    sign_message, Hash32, PK_LEN, SIG_LEN,
 };
 use crate::params::{
     is_supported_addr_version, NetworkParams, ADDR_VERSION_MULTISIG_SQISIGN_L1,
-    ADDR_VERSION_SQISIGN_L1, DUST_FLOOR, MAX_MULTISIG_KEYS, MIN_RELAY_FEE_PER_BYTE,
+    ADDR_VERSION_SQISIGN_L1, DUST_FLOOR, MAX_MULTISIG_KEYS, MAX_TX_IO, MAX_TX_SIZE,
+    MIN_RELAY_FEE_PER_BYTE,
 };
 use crate::types::{OutPoint, Output, Transaction, TxAuth, Utxo};
 
@@ -101,17 +107,34 @@ pub enum LocalVote {
     Up(Hash32),
 }
 
+/// Set in the receiver count of an encoded bundle if any receiver pays a fee. Bundles without
+/// fees keep the encoding, and so the ids and state hashes, they had before fees existed.
+const BUNDLE_HAS_FEES: u8 = 0x80;
+
 /// The receivers of a peg-out candidate, approved and paid together: 1 to `MAX_BUNDLE` distinct
-/// outputs with supported versions and non-zero amounts, sorted, whose total fits a `u64`.
+/// outputs with supported versions and non-zero amounts, sorted, whose total fits a `u64`, each
+/// with a miner fee smaller than its amount.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bundle {
+    /// The amounts are what leaves the slot, before the fees.
     receivers: Vec<Output>,
+    /// The fee of each receiver.
+    fees: Vec<u64>,
 }
 
 impl Bundle {
-    pub fn new(mut receivers: Vec<Output>) -> Option<Self> {
+    /// A bundle without fees.
+    pub fn new(receivers: Vec<Output>) -> Option<Self> {
+        Self::with_fees(receivers.into_iter().map(|r| (r, 0)).collect())
+    }
+
+    /// A bundle of `(receiver, fee)`, where the fee is taken from the receiver's amount.
+    pub fn with_fees(mut receivers: Vec<(Output, u64)>) -> Option<Self> {
         receivers.sort();
-        let valid = (1..=MAX_BUNDLE).contains(&receivers.len())
+        let fees_fit = receivers.iter().all(|(r, fee)| *fee < r.amount);
+        let (receivers, fees): (Vec<Output>, Vec<u64>) = receivers.into_iter().unzip();
+        let valid = fees_fit
+            && (1..=MAX_BUNDLE).contains(&receivers.len())
             && receivers.windows(2).all(|w| w[0] != w[1])
             && receivers
                 .iter()
@@ -120,14 +143,28 @@ impl Bundle {
                 .iter()
                 .try_fold(0u64, |a, r| a.checked_add(r.amount))
                 .is_some();
-        valid.then_some(Self { receivers })
+        valid.then_some(Self { receivers, fees })
     }
 
+    /// The receivers with the amounts taken from the slot for them, before their fees.
     pub fn receivers(&self) -> &[Output] {
         &self.receivers
     }
 
-    /// Sum of the receivers' amounts.
+    /// The miner fee of each of the `receivers`.
+    pub fn fees(&self) -> &[u64] {
+        &self.fees
+    }
+
+    /// What each receiver is actually paid: its amount minus its fee.
+    pub fn payouts(&self) -> impl Iterator<Item = Output> + '_ {
+        self.receivers
+            .iter()
+            .zip(&self.fees)
+            .map(|(r, fee)| Output::new(r.addr_version, r.addr_hash, r.amount - fee))
+    }
+
+    /// Sum of the receivers' amounts, fees included: what the bundle takes from the slot.
     pub fn total(&self) -> u64 {
         self.receivers.iter().map(|r| r.amount).sum()
     }
@@ -140,20 +177,30 @@ impl Bundle {
     }
 
     pub(crate) fn encode(&self, enc: &mut Encoder) {
-        enc.write_u8(self.receivers.len() as u8);
-        for r in &self.receivers {
+        let has_fees = self.fees.iter().any(|f| *f > 0);
+        let flag = if has_fees { BUNDLE_HAS_FEES } else { 0 };
+        enc.write_u8(self.receivers.len() as u8 | flag);
+        for (r, fee) in self.receivers.iter().zip(&self.fees) {
             enc.write_u8(r.addr_version);
             enc.write_bytes(&r.addr_hash);
             enc.write_u64_le(r.amount);
+            if has_fees {
+                enc.write_u64_le(*fee);
+            }
         }
     }
 
     pub(crate) fn decode(dec: &mut Decoder<'_>) -> CodecResult<Self> {
-        let n = dec.read_u8()? as usize;
-        let receivers = (0..n)
-            .map(|_| read_output(dec))
+        let n = dec.read_u8()?;
+        let has_fees = n & BUNDLE_HAS_FEES != 0;
+        let receivers = (0..n & !BUNDLE_HAS_FEES)
+            .map(|_| {
+                let r = read_output(dec)?;
+                Ok((r, if has_fees { dec.read_u64_le()? } else { 0 }))
+            })
             .collect::<CodecResult<_>>()?;
-        Self::new(receivers).ok_or_else(|| CodecError::OutOfBounds("drivechain bundle".into()))
+        Self::with_fees(receivers)
+            .ok_or_else(|| CodecError::OutOfBounds("drivechain bundle".into()))
     }
 
     /// A bundle of one receiver, as written before bundles existed.
@@ -193,10 +240,18 @@ fn read_output(dec: &mut Decoder<'_>) -> CodecResult<Output> {
 /// Data carried by a revealed tagged fake key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TaggedKey {
-    /// `DC_W | slot | receiver_version | receiver_hash[32] | amount u64le | 0-pad`
-    Withdraw { slot: u8, receiver: Output },
-    /// `DC_D | slot | sidechain_dest[32] | 0-pad`
-    Deposit { slot: u8, dest: Hash32 },
+    /// `DC_W | slot | receiver_version | receiver_hash[32] | amount u64le | fee u64le | 0-pad`
+    ///
+    /// The slot loses `amount`, of which the receiver gets `amount - fee`.
+    Withdraw {
+        slot: u8,
+        receiver: Output,
+        fee: u64,
+    },
+    /// `DC_D | slot | sidechain_dest[32] | fee u64le | 0-pad`
+    ///
+    /// The slot is credited the output's amount minus `fee`.
+    Deposit { slot: u8, dest: Hash32, fee: u64 },
     /// `DC_S | state_hash[32] | 0-pad`
     State { state_hash: Hash32 },
 }
@@ -205,17 +260,23 @@ impl TaggedKey {
     pub fn to_key(&self) -> [u8; PK_LEN] {
         let mut k = [0u8; PK_LEN];
         match self {
-            TaggedKey::Withdraw { slot, receiver } => {
+            TaggedKey::Withdraw {
+                slot,
+                receiver,
+                fee,
+            } => {
                 k[..4].copy_from_slice(&TAG_W);
                 k[4] = *slot;
                 k[5] = receiver.addr_version;
                 k[6..38].copy_from_slice(&receiver.addr_hash);
                 k[38..46].copy_from_slice(&receiver.amount.to_le_bytes());
+                k[46..54].copy_from_slice(&fee.to_le_bytes());
             }
-            TaggedKey::Deposit { slot, dest } => {
+            TaggedKey::Deposit { slot, dest, fee } => {
                 k[..4].copy_from_slice(&TAG_D);
                 k[4] = *slot;
                 k[5..37].copy_from_slice(dest);
+                k[37..45].copy_from_slice(&fee.to_le_bytes());
             }
             TaggedKey::State { state_hash } => {
                 k[..4].copy_from_slice(&TAG_S);
@@ -226,8 +287,9 @@ impl TaggedKey {
     }
 
     /// Parse a revealed key. Returns `None` for anything that is not a canonical tagged key
-    /// (unknown tag, slot `>= SLOTS`, unsupported receiver version, zero amount, non-zero
-    /// padding), so every parsed withdraw/deposit key is one the treasury tx can include.
+    /// (unknown tag, slot `>= SLOTS`, unsupported receiver version, zero amount, a fee that
+    /// leaves nothing to the receiver, non-zero padding). A deposit must also carry more than its
+    /// fee, which its key can't tell.
     pub fn parse(k: &[u8; PK_LEN]) -> Option<Self> {
         let tag: [u8; 4] = k[..4].try_into().unwrap();
         if tag != TAG_S && k[4] as usize >= SLOTS {
@@ -239,17 +301,20 @@ impl TaggedKey {
                 addr_hash: k[6..38].try_into().unwrap(),
                 amount: u64::from_le_bytes(k[38..46].try_into().unwrap()),
             };
-            if !is_supported_addr_version(receiver.addr_version) || receiver.amount == 0 {
+            let fee = u64::from_le_bytes(k[46..54].try_into().unwrap());
+            if !is_supported_addr_version(receiver.addr_version) || fee >= receiver.amount {
                 return None;
             }
             TaggedKey::Withdraw {
                 slot: k[4],
                 receiver,
+                fee,
             }
         } else if tag == TAG_D {
             TaggedKey::Deposit {
                 slot: k[4],
                 dest: k[5..37].try_into().unwrap(),
+                fee: u64::from_le_bytes(k[37..45].try_into().unwrap()),
             }
         } else if tag == TAG_S {
             TaggedKey::State {
@@ -308,13 +373,19 @@ impl TaggedOutput {
                 let receivers = keys
                     .iter()
                     .map(|k| match k {
-                        TaggedKey::Withdraw { slot: s, receiver } if s == slot => {
-                            Some(receiver.clone())
-                        }
+                        TaggedKey::Withdraw {
+                            slot: s,
+                            receiver,
+                            fee,
+                        } if s == slot => Some((receiver.clone(), *fee)),
                         _ => None,
                     })
                     .collect::<Option<Vec<_>>>()?;
-                Some(Self::withdraw(*slot, &Bundle::new(receivers)?, refund))
+                Some(Self::withdraw(
+                    *slot,
+                    &Bundle::with_fees(receivers)?,
+                    refund,
+                ))
             }
             [k] => Some(k.output(refund)),
             _ => None,
@@ -327,9 +398,11 @@ impl TaggedOutput {
             keys: bundle
                 .receivers
                 .iter()
-                .map(|r| TaggedKey::Withdraw {
+                .zip(&bundle.fees)
+                .map(|(r, fee)| TaggedKey::Withdraw {
                     slot,
                     receiver: r.clone(),
+                    fee: *fee,
                 })
                 .collect(),
             refund,
@@ -352,15 +425,25 @@ impl TaggedOutput {
 
     /// The bundle of a peg-out candidate.
     pub fn bundle(&self) -> Option<Bundle> {
-        let receivers = self
+        let (receivers, fees) = self
             .keys
             .iter()
             .map(|k| match k {
-                TaggedKey::Withdraw { receiver, .. } => Some(receiver.clone()),
+                TaggedKey::Withdraw { receiver, fee, .. } => Some((receiver.clone(), *fee)),
                 _ => None,
             })
-            .collect::<Option<Vec<_>>>()?;
-        Some(Bundle { receivers })
+            .collect::<Option<Vec<_>>>()?
+            .into_iter()
+            .unzip();
+        Some(Bundle { receivers, fees })
+    }
+
+    /// The destination and miner fee of a deposit.
+    pub fn deposit(&self) -> Option<(Hash32, u64)> {
+        match self.keys.first()? {
+            TaggedKey::Deposit { dest, fee, .. } => Some((*dest, *fee)),
+            _ => None,
+        }
     }
 
     /// Whether this is a deposit or peg-out candidate, which only the treasury tx may include.
@@ -582,11 +665,11 @@ pub struct Owed {
 
 impl Owed {
     /// Every output the treasury tx must pay for this peg-out.
-    pub fn outputs(&self) -> impl Iterator<Item = &Output> {
-        self.bundle.receivers().iter().chain(&self.bond)
+    pub fn outputs(&self) -> impl Iterator<Item = Output> + '_ {
+        self.bundle.payouts().chain(self.bond.clone())
     }
 
-    /// What the peg-out takes from its slot (saturating, so an impossible sum is never
+    /// What the peg-out takes from its slot, fees included (saturating, so an impossible sum is never
     /// approved).
     pub fn total(&self) -> u64 {
         self.bundle
@@ -836,7 +919,8 @@ pub fn initial_state() -> DrivechainState {
 }
 
 /// What the treasury tx contributes besides votes: new candidates (distinct bundles, each with
-/// the bond of the first input carrying it) and credits (deposits plus proposal bonds) per slot.
+/// the bond of the first input carrying it) and credits (deposits without their fees, plus
+/// proposal bonds) per slot.
 #[derive(Debug, Default)]
 struct TreasuryInputs {
     candidates: [Vec<(Bundle, Option<Output>)>; SLOTS],
@@ -921,6 +1005,11 @@ fn find_bootstrap_output(
     })
 }
 
+/// What a deposit output of `amount` with a miner fee of `fee` adds to its slot, if anything.
+pub fn deposit_credit(amount: u64, fee: u64) -> Option<u64> {
+    amount.checked_sub(fee).filter(|c| *c > 0)
+}
+
 fn collect_treasury_inputs(
     prev: &DrivechainState,
     tx: &Transaction,
@@ -958,9 +1047,12 @@ fn collect_treasury_inputs(
                 c.push((bundle, bond));
             }
         }
+        let fee = tagged.as_ref().and_then(TaggedOutput::deposit);
+        let credit = deposit_credit(utxo.output.amount, fee.map_or(0, |(_, fee)| fee))
+            .ok_or("drivechain: deposit does not cover its fee")?;
         let d = &mut ti.deposits[slot];
         *d = d
-            .checked_add(utxo.output.amount)
+            .checked_add(credit)
             .ok_or("drivechain: deposit overflow")?;
     }
     Ok(ti)
@@ -1058,12 +1150,13 @@ fn apply_treasury_tx(
     let ti = collect_treasury_inputs(base, tx, spent)?;
     let payouts = &base.owed;
 
-    // Outputs = payouts (exact) + exactly one new treasury output.
+    // Outputs = payouts (exact) + exactly one new treasury output. What they leave out is exactly
+    // the fees of the deposits and payouts, which are the miner's.
     let mut remaining: Vec<(usize, &Output)> = tx.outputs.iter().enumerate().collect();
     for p in payouts.iter().flat_map(Owed::outputs) {
         let pos = remaining
             .iter()
-            .position(|(_, o)| *o == p)
+            .position(|(_, o)| **o == p)
             .ok_or("drivechain: approved peg-out not paid")?;
         remaining.remove(pos);
     }
@@ -1112,11 +1205,109 @@ pub struct PendingInput {
     pub output: TaggedOutput,
 }
 
+/// Size of the auth spending `output` with one signature.
+fn auth_size(output: &TaggedOutput) -> usize {
+    // Version, threshold, both counts, the keys and the signature with its index.
+    5 + output.pubkeys().len() * PK_LEN + SIG_LEN
+}
+
+/// A deposit's miner fee and the size it is compared by, that of its auth. Deposits to the same
+/// address share the auth, but aren't given credit for it.
+fn deposit_fee_rate(output: &TaggedOutput) -> (u64, usize) {
+    let fee = output.deposit().map_or(0, |(_, fee)| fee);
+    (fee, auth_size(output))
+}
+
+/// Compare two `(fee, size)` by fee per byte.
+fn cmp_fee_rate(a: (u64, usize), b: (u64, usize)) -> Ordering {
+    (u128::from(a.0) * b.1 as u128).cmp(&(u128::from(b.0) * a.1 as u128))
+}
+
+/// The room of a block template that the treasury tx shares with the mempool.
+pub struct BlockSpace<'a> {
+    /// Bytes left for the treasury tx and the mempool txs.
+    pub free: usize,
+    /// `(fee, size)` of the mempool txs waiting for the block, by descending fee rate.
+    pub rivals: &'a [(u64, usize)],
+}
+
+impl BlockSpace<'_> {
+    /// Take `size` bytes for a deposit paying `rate`, if they are free after every mempool tx that
+    /// pays the same rate or better got its place. Ask by descending rate. Without a fee that is
+    /// after the whole mempool.
+    fn take(&mut self, rate: (u64, usize), size: usize) -> bool {
+        while let Some((rival, rest)) = self.rivals.split_first() {
+            if cmp_fee_rate(*rival, rate) == Ordering::Less {
+                break;
+            }
+            // One that doesn't fit is left out of the block, and a smaller one may still fit.
+            self.free = self.free.checked_sub(rival.1).unwrap_or(self.free);
+            self.rivals = rest;
+        }
+        match self.free.checked_sub(size) {
+            Some(free) => {
+                self.free = free;
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// Keeps the treasury tx being built within `MAX_TX_IO` inputs and `MAX_TX_SIZE` bytes, counting
+/// what each input adds to it before anything is signed.
+struct TreasuryTxRoom {
+    inputs: usize,
+    size: usize,
+    /// Addresses that already have their auth: the inputs paying the same one share it.
+    signed: HashSet<Hash32>,
+}
+
+impl TreasuryTxRoom {
+    /// A tx with no inputs yet, paying `payouts` and the new treasury.
+    fn new(payouts: &[Owed]) -> Self {
+        // The coinbase flag and the input, output and auth counts.
+        const FRAME: usize = 1 + 3 * 3;
+        // Version, hash and the longest varint amount.
+        const OUTPUT: usize = 1 + 32 + 10;
+        let outputs = 1 + payouts.iter().flat_map(Owed::outputs).count();
+        Self {
+            inputs: 0,
+            size: FRAME + outputs * OUTPUT,
+            signed: HashSet::new(),
+        }
+    }
+
+    /// The bytes that the input `op` paying `output` would add, or `None` if it doesn't fit.
+    fn cost(&self, op: &OutPoint, output: &TaggedOutput) -> Option<usize> {
+        let mut enc = Encoder::new();
+        op.encode(&mut enc);
+        let mut cost = enc.as_slice().len();
+        if !self.signed.contains(&output.address()) {
+            cost += auth_size(output);
+        }
+        (self.inputs < MAX_TX_IO && self.size + cost <= MAX_TX_SIZE).then_some(cost)
+    }
+
+    /// Count the input `op` paying `output`, unless it doesn't fit.
+    fn add(&mut self, op: &OutPoint, output: &TaggedOutput) -> bool {
+        let Some(cost) = self.cost(op, output) else {
+            return false;
+        };
+        self.inputs += 1;
+        self.size += cost;
+        self.signed.insert(output.address());
+        true
+    }
+}
+
 /// Build (and sign with `K`) the treasury tx for a block at `height` on top of `prev`, adding
 /// `pending` to the drivechain state and casting `votes`. Being included counts as a candidate's
 /// first upvote, so a proposal is only included if its slot's vote is an upvote on that very
 /// bundle. If several outputs propose it, only the first is included, so the others can still get
-/// their bonds back. Returns `None` when there is nothing to do or no treasury yet.
+/// their bonds back. Deposits are included after the proposals, by descending fee rate and
+/// then oldest first, if they fit in the tx and in what better paying mempool txs leave of
+/// `space`; the others wait for the next block. Returns `None` when there is nothing to do or no treasury yet.
 pub fn build_treasury_tx(
     params: &NetworkParams,
     prev: &DrivechainState,
@@ -1124,6 +1315,7 @@ pub fn build_treasury_tx(
     height: u64,
     pending: &[PendingInput],
     votes: &[LocalVote; SLOTS],
+    mut space: BlockSpace,
 ) -> Option<Transaction> {
     let treasury_op = prev.treasury?;
     let mut base = prev.clone();
@@ -1141,9 +1333,22 @@ pub fn build_treasury_tx(
         ..Default::default()
     };
     let mut chosen: Vec<&PendingInput> = Vec::new();
-    // In a fixed order, whatever order the outputs were learned in.
+    let mut room = TreasuryTxRoom::new(&payouts);
+    if !room.add(&treasury_op, &prev.committed_key().output(None)) {
+        return None;
+    }
+    // In a fixed order, whatever order the outputs were learned in. Proposals go first, so that
+    // no amount of deposits can crowd out a vote.
     let mut pending: Vec<&PendingInput> = pending.iter().collect();
-    pending.sort_by_key(|p| p.outpoint);
+    pending.sort_by(|a, b| {
+        let is_deposit = |p: &PendingInput| p.output.deposit().is_some();
+        let rate = |p: &PendingInput| deposit_fee_rate(&p.output);
+        (is_deposit(a).cmp(&is_deposit(b)))
+            .then_with(|| cmp_fee_rate(rate(b), rate(a)))
+            .then_with(|| a.outpoint.cmp(&b.outpoint))
+    });
+    // The payouts and the vote have their place in the block whatever the mempool pays.
+    let mut reserved = false;
     for p in pending {
         let Some(i) = p.output.slot().filter(|i| *i < SLOTS) else {
             continue;
@@ -1159,9 +1364,29 @@ pub fn build_treasury_tx(
             {
                 continue;
             }
+            if !room.add(&p.outpoint, &p.output) {
+                continue;
+            }
             new.push((bundle, bond_refund(p.output.refund, p.utxo.output.amount)));
         }
-        ti.deposits[i] = ti.deposits[i].checked_add(p.utxo.output.amount)?;
+        let fee = p.output.deposit().map_or(0, |(_, fee)| fee);
+        let Some(credit) = deposit_credit(p.utxo.output.amount, fee) else {
+            continue;
+        };
+        if p.output.deposit().is_some() {
+            if !reserved {
+                space.free = space.free.saturating_sub(room.size);
+                reserved = true;
+            }
+            let Some(cost) = room.cost(&p.outpoint, &p.output) else {
+                continue;
+            };
+            if !space.take(deposit_fee_rate(&p.output), cost) {
+                continue;
+            }
+            room.add(&p.outpoint, &p.output);
+        }
+        ti.deposits[i] = ti.deposits[i].checked_add(credit)?;
         chosen.push(p);
     }
 
@@ -1181,7 +1406,7 @@ pub fn build_treasury_tx(
     inputs.extend(chosen.iter().map(|p| (p.outpoint, p.utxo.clone())));
     inputs.sort_by_key(|(op, _)| *op);
 
-    let mut outputs: Vec<Output> = payouts.iter().flat_map(Owed::outputs).cloned().collect();
+    let mut outputs: Vec<Output> = payouts.iter().flat_map(Owed::outputs).collect();
     outputs.push(Output::new_v2(next.treasury_address(), amount));
     outputs.sort();
 
@@ -1197,10 +1422,11 @@ pub fn build_treasury_tx(
     let mut keys: Vec<TaggedOutput> = vec![prev.committed_key().output(None)];
     keys.extend(chosen.iter().map(|p| p.output.clone()));
     let mut auth: Vec<TxAuth> = Vec::new();
+    let mut signed = HashSet::new();
     for k in keys {
-        let a = k.sign_auth(&sighash)?;
-        if !auth.iter().any(|x| x.addr_hash() == a.addr_hash()) {
-            auth.push(a);
+        // Signing is slow, so not once per input: those paying the same address share the auth.
+        if signed.insert(k.address()) {
+            auth.push(k.sign_auth(&sighash)?);
         }
     }
     auth.sort_by_key(|a| (a.addr_version(), a.addr_hash()));
@@ -1218,10 +1444,12 @@ mod tests {
         let cand = TaggedKey::Withdraw {
             slot: 3,
             receiver: Output::new_v1([7u8; 32], 123_456_789),
+            fee: 0,
         };
         let depo = TaggedKey::Deposit {
             slot: 5,
             dest: [9u8; 32],
+            fee: 0,
         };
         let stat = TaggedKey::State {
             state_hash: [1u8; 32],
@@ -1239,11 +1467,243 @@ mod tests {
         let zero_amount = TaggedKey::Withdraw {
             slot: 0,
             receiver: Output::new_v1([7u8; 32], 0),
+            fee: 0,
         };
         assert_eq!(TaggedKey::parse(&zero_amount.to_key()), None);
         assert!(TaggedKey::is_restricted(&cand.to_key()));
         assert!(TaggedKey::is_restricted(&depo.to_key()));
         assert!(!TaggedKey::is_restricted(&stat.to_key()));
+    }
+
+    /// The space of a block with an empty mempool.
+    fn empty_block() -> BlockSpace<'static> {
+        BlockSpace {
+            free: crate::params::MAX_BLOCK_SIZE,
+            rivals: &[],
+        }
+    }
+
+    #[test]
+    fn deposits_compete_with_the_mempool_by_fee_rate() {
+        let params = NetworkParams::for_network(Network::Devnet);
+        let op = |out_index: u32| OutPoint {
+            height: 300,
+            tx_index: 1,
+            out_index,
+        };
+        let utxo = |addr: Hash32| Utxo {
+            txid: [0; 32],
+            output: Output::new_v2(addr, 100_000),
+            is_coinbase: false,
+        };
+        let mut prev = initial_state();
+        prev.treasury = Some(op(0));
+        let treasury = utxo(prev.committed_key().address());
+        // Two deposits without a fee, two with one, and the proposal, all to different slots.
+        let deposits = [(1u8, 0u64), (2, 700), (3, 0), (4, 7_000)];
+        let mut pending: Vec<PendingInput> = deposits
+            .into_iter()
+            .map(|(slot, fee)| {
+                let dest = [slot; 32];
+                let output = TaggedKey::Deposit { slot, dest, fee }.output(None);
+                PendingInput {
+                    outpoint: op(slot.into()),
+                    utxo: utxo(output.address()),
+                    output,
+                }
+            })
+            .collect();
+        let size = auth_size(&pending[0].output);
+        assert_eq!(size, 347);
+        let bundle = Bundle::new(vec![Output::new_v1([1; 32], 500)]).unwrap();
+        let output = TaggedOutput::withdraw(0, &bundle, None);
+        pending.push(PendingInput {
+            outpoint: op(5),
+            utxo: utxo(output.address()),
+            output,
+        });
+        let mut votes: [LocalVote; SLOTS] = Default::default();
+        votes[0] = LocalVote::Up(bundle.id());
+        // The slots whose outputs are included with `free` bytes besides the ones the tx needs for
+        // its own and the proposal's.
+        let mut base = TreasuryTxRoom::new(&[]);
+        assert!(base.add(&op(0), &prev.committed_key().output(None)));
+        assert!(base.add(&pending[4].outpoint, &pending[4].output));
+        let included = |free: usize, rivals: &[(u64, usize)]| -> Vec<u32> {
+            let space = BlockSpace {
+                free: base.size + free,
+                rivals,
+            };
+            let tx = build_treasury_tx(&params, &prev, &treasury, 301, &pending, &votes, space);
+            let tx = tx.unwrap();
+            // What isn't paid out nor left in the treasury is the fees of the included deposits.
+            let fees: u64 = deposits
+                .iter()
+                .filter(|(slot, _)| tx.inputs.contains(&op((*slot).into())))
+                .map(|(_, fee)| fee)
+                .sum();
+            let left = tx.inputs.len() as u64 * 100_000 - fees;
+            assert_eq!(tx.outputs.iter().map(|o| o.amount).sum::<u64>(), left);
+            tx.inputs[1..].iter().map(|i| i.out_index).collect()
+        };
+        let one = size + 4; // with its outpoint
+                            // The best paying first, then the oldest, and always the proposal.
+        assert_eq!(included(4 * one, &[]), [1, 2, 3, 4, 5]);
+        assert_eq!(included(3 * one, &[]), [1, 2, 4, 5]);
+        assert_eq!(included(2 * one, &[]), [2, 4, 5]);
+        assert_eq!(included(one, &[]), [4, 5]);
+        assert_eq!(included(0, &[]), [5]);
+
+        // A mempool tx at 10 grains per byte goes before the deposit paying about 2, but after the
+        // one paying about 20. One at 1 grain per byte only goes before the free ones.
+        let (dear, cheap) = ((10 * 500, 500), (500, 500));
+        assert_eq!(included(one + 500, &[dear]), [4, 5]);
+        assert_eq!(included(2 * one + 500, &[dear]), [2, 4, 5]);
+        assert_eq!(included(2 * one, &[cheap]), [2, 4, 5]);
+        assert_eq!(included(3 * one + 200, &[cheap]), [2, 4, 5]);
+        assert_eq!(included(3 * one + 500, &[cheap]), [1, 2, 4, 5]);
+        // One that doesn't fit takes no space.
+        assert_eq!(included(2 * one, &[(900_000, 50_000)]), [2, 4, 5]);
+    }
+
+    #[test]
+    fn treasury_tx_room_counts_the_real_size_and_stops_at_the_limits() {
+        let op = |out_index: u32| OutPoint {
+            height: 300,
+            tx_index: 1,
+            out_index,
+        };
+        let deposit = |i: u32| {
+            let mut dest = [0u8; 32];
+            dest[..4].copy_from_slice(&i.to_le_bytes());
+            TaggedKey::Deposit {
+                slot: 1,
+                dest,
+                fee: 0,
+            }
+            .output(Some([0x55; PK_LEN]))
+        };
+
+        // Against a real tx, where two of the inputs share an address.
+        let params = NetworkParams::for_network(Network::Devnet);
+        let mut prev = initial_state();
+        prev.treasury = Some(op(0));
+        let owed = Owed {
+            slot: 0,
+            bundle: Bundle::new(vec![Output::new_v1([1; 32], 500)]).unwrap(),
+            bond: Some(Output::new_v1([2; 32], 600)),
+        };
+        prev.owed.push(owed);
+        let utxo = |addr: Hash32| Utxo {
+            txid: [0; 32],
+            output: Output::new_v2(addr, 10_000),
+            is_coinbase: false,
+        };
+        let pending: Vec<PendingInput> = [(1, 7), (2, 7), (3, 8)]
+            .into_iter()
+            .map(|(out_index, dest)| PendingInput {
+                outpoint: op(out_index),
+                utxo: utxo(deposit(dest).address()),
+                output: deposit(dest),
+            })
+            .collect();
+        let treasury = utxo(prev.committed_key().address());
+        let votes = Default::default();
+        let tx = build_treasury_tx(
+            &params,
+            &prev,
+            &treasury,
+            301,
+            &pending,
+            &votes,
+            empty_block(),
+        )
+        .unwrap();
+        assert_eq!((tx.inputs.len(), tx.auth.len()), (4, 3));
+        let mut room = TreasuryTxRoom::new(&prev.owed);
+        assert!(room.add(&op(0), &prev.committed_key().output(None)));
+        for p in &pending {
+            assert!(room.add(&p.outpoint, &p.output));
+        }
+        let real = tx.to_bytes().len();
+        // Only the varints are rounded up.
+        assert!(
+            (real..real + 40).contains(&room.size),
+            "{real} {}",
+            room.size
+        );
+
+        // Deposits to different addresses run out of bytes, to the same one, out of inputs.
+        let mut room = TreasuryTxRoom::new(&[]);
+        let fit = (0..)
+            .take_while(|i| room.add(&op(*i), &deposit(*i)))
+            .count();
+        assert!((200..400).contains(&fit), "{fit}");
+        assert!(room.size <= MAX_TX_SIZE);
+        let mut room = TreasuryTxRoom::new(&[]);
+        let fit = (0..).take_while(|i| room.add(&op(*i), &deposit(0))).count();
+        assert_eq!(fit, MAX_TX_IO);
+    }
+
+    #[test]
+    fn fees_are_part_of_keys_and_bundles_that_have_them() {
+        let r = |b: u8, amount: u64| Output::new_v1([b; 32], amount);
+        let withdraw = |amount: u64, fee: u64| TaggedKey::Withdraw {
+            slot: 3,
+            receiver: r(7, amount),
+            fee,
+        };
+        let deposit = |fee: u64| TaggedKey::Deposit {
+            slot: 3,
+            dest: [9; 32],
+            fee,
+        };
+        for k in [withdraw(500, 499), deposit(1), deposit(u64::MAX)] {
+            assert_eq!(TaggedKey::parse(&k.to_key()), Some(k.clone()));
+            assert!(TaggedKey::is_restricted(&k.to_key()));
+        }
+        // Nothing would be left for the receiver.
+        for fee in [500, 501, u64::MAX] {
+            assert_eq!(TaggedKey::parse(&withdraw(500, fee).to_key()), None);
+            assert!(Bundle::with_fees(vec![(r(7, 500), fee)]).is_none());
+        }
+        assert_eq!(deposit_credit(500, 499), Some(1));
+        assert_eq!(deposit_credit(500, 500), None);
+        assert_eq!(deposit_credit(500, 501), None);
+
+        // Without fees, bundles are encoded, and so hashed, as before fees existed.
+        let encoded = |b: &Bundle| {
+            let mut enc = Encoder::new();
+            b.encode(&mut enc);
+            enc.into_bytes()
+        };
+        let free = Bundle::new(vec![r(1, 500), r(2, 600)]).unwrap();
+        let mut old = vec![2u8];
+        for (b, amount) in [(1u8, 500u64), (2, 600)] {
+            old.push(ADDR_VERSION_SQISIGN_L1);
+            old.extend([b; 32]);
+            old.extend(amount.to_le_bytes());
+        }
+        assert_eq!(encoded(&free), old);
+
+        // The same payouts with a fee are another bundle, which takes the same from the slot.
+        let paying = Bundle::with_fees(vec![(r(2, 600), 40), (r(1, 500), 0)]).unwrap();
+        assert_ne!(paying.id(), free.id());
+        assert_eq!((paying.total(), free.total()), (1_100, 1_100));
+        assert_eq!(paying.fees(), [0, 40]);
+        let paid: Vec<Output> = paying.payouts().collect();
+        assert_eq!(paid, [r(1, 500), r(2, 560)]);
+        for b in [&free, &paying] {
+            let bytes = encoded(b);
+            let mut dec = Decoder::new(&bytes);
+            assert_eq!(Bundle::decode(&mut dec).unwrap(), *b);
+            dec.ensure_eof().unwrap();
+            let out = TaggedOutput::withdraw(2, b, None);
+            let auth = out.sign_auth(&[0; 32]).unwrap();
+            assert_eq!(auth_tagged_key(&auth).unwrap().bundle().as_ref(), Some(b));
+        }
+        // One receiver can't be there twice, with two fees.
+        assert!(Bundle::with_fees(vec![(r(1, 500), 1), (r(1, 500), 2)]).is_none());
     }
 
     #[test]
@@ -1349,11 +1809,13 @@ mod tests {
         let w = |slot: u8, b: u8| TaggedKey::Withdraw {
             slot,
             receiver: r(b, 1),
+            fee: 0,
         };
         assert!(TaggedOutput::new(vec![w(1, 1), w(2, 2)], None).is_none());
         let d = TaggedKey::Deposit {
             slot: 1,
             dest: [0u8; 32],
+            fee: 0,
         };
         assert!(TaggedOutput::new(vec![w(1, 1), d.clone()], None).is_none());
         assert!(TaggedOutput::new(vec![d.clone(), d], None).is_none());

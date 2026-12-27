@@ -515,7 +515,7 @@ fn drivechain_deposits_votes_withdrawals_and_refunds_across_nodes() {
         "--pay",
         &format!("{r2}:1000"),
         "--pay",
-        &format!("{r3}:2000"),
+        &format!("{r3}:2000-150"),
         "--wallet",
         wallet_arg,
     ]);
@@ -529,6 +529,10 @@ fn drivechain_deposits_votes_withdrawals_and_refunds_across_nodes() {
         .map(|k| k.trim().to_string())
         .collect();
     assert_eq!(fake_keys.len(), 2, "{out}");
+    assert!(
+        out.contains("2000 grains (minus 150 of miner fee)"),
+        "{out}"
+    );
     assert!(!cli_field(&out, "refund key:").is_empty());
     let proposal = parse_address(cli_field(&out, "proposal address:"))
         .unwrap()
@@ -758,7 +762,7 @@ fn check_history(node: &Node, paid_to: Hash32) {
     );
     assert_eq!(by_hash, block);
     let slot0 = SlotBlock::from_json(&block, 0).unwrap();
-    assert_eq!(slot0.payouts, [Output::new_v1(paid_to, 40_000_000)]);
+    assert_eq!(slot0.payouts, [(Output::new_v1(paid_to, 40_000_000), 0)]);
     assert!(SlotBlock::from_json(&block, 1).unwrap().payouts.is_empty());
     let empty = node.call("drivechain_block", serde_json::json!({ "height": 40 }));
     assert_eq!(empty["events"], serde_json::json!([]));

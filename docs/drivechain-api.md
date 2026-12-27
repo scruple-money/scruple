@@ -16,11 +16,11 @@ All methods are JSON-RPC methods like any other (`{"method": ..., "params": {...
 
 ## Events
 
-Every event has a `kind`, a `slot` and a `txid`, which is `null` for what the block does by itself (approvals and drops). The ones about a peg-out have its `bundle` id, `receivers: [{receiver, amount}]` and their total `amount`.
+Every event has a `kind`, a `slot` and a `txid`, which is `null` for what the block does by itself (approvals and drops). The ones about a peg-out have its `bundle` id, `receivers: [{receiver, amount, fee}]` and their total `amount`. The `fee` is for the miner that pays it and comes out of the `amount`: the slot loses `amount`, and the receiver gets `amount - fee`.
 
 | `kind`       | meaning                                                                            | more fields |
 | ---          | ---                                                                                | --- |
-| `deposit`    | coins entered the slot                                                             | `dest`, `amount`, `outpoint` |
+| `deposit`    | coins entered the slot                                                             | `dest`, `amount` (credited to the slot, after the fee), `fee` (taken by the miner), `outpoint` |
 | `proposed`   | a bundle became a candidate, with its first vote                                   | `bond`, `bond_amount`, `deadline`, `outpoint` |
 | `extra_bond` | another output proposing the same bundle in the same block: its bond is lost        | `bond_amount`, `outpoint` |
 | `approved`   | it got enough votes: its coins left the slot                                       | `bond`, `votes` |
@@ -32,7 +32,7 @@ Every event has a `kind`, a `slot` and a `txid`, which is `null` for what the bl
 
 An output that was funded but neither announced nor refunded is not here: until it is spent, nobody can tell it from any other output.
 
-**A bundle id is only who gets paid and how much.** The same bundle can be proposed for several slots, and again for the same slot after it was dropped, so always show the slot next to it. `(slot, proposed.height)` identifies a single proposal.
+**A bundle id is only who gets paid, how much and with what fees.** Sidechains should check the fees of a bundle before supporting it: the same payouts with a bigger fee are another bundle, which pays its receivers less. The same bundle can be proposed for several slots, and again for the same slot after it was dropped, so always show the slot next to it. `(slot, proposed.height)` identifies a single proposal.
 
 ## Methods
 
@@ -40,7 +40,7 @@ An output that was funded but neither announced nor refunded is not here: until 
 
 `{height, hash, prev_hash, timestamp, confirmations, treasury_created, events, votes, slots}`. `slots` has each slot's totals after the block. It is an error if the block is not in the active chain.
 
-Sidechain nodes written in Rust can read the reply with `scruple::drivechain_history::SlotBlock::from_json(&reply, slot)`, which gives the slot's deposits and payouts, and nothing if the reply is malformed.
+Sidechain nodes written in Rust can read the reply with `scruple::drivechain_history::SlotBlock::from_json(&reply, slot)`, which gives the slot's deposits (after fees) and payouts (each with its fee), and nothing if the reply is malformed.
 
 ### `drivechain_history {slot?, bundle?, kinds?, from_height?, to_height?, oldest_first?, limit?, cursor?}`
 
@@ -54,7 +54,7 @@ Sidechain nodes written in Rust can read the reply with `scruple::drivechain_his
 {
   "slot": 3,
   "status": "paid",
-  "bundle": "6dff...f5f4", "amount": 999999, "receivers": [{ "receiver": "txsl1...", "amount": 999999 }],
+  "bundle": "6dff...f5f4", "amount": 999999, "receivers": [{ "receiver": "txsl1...", "amount": 999999, "fee": 500 }],
   "bond": { "receiver": "txsl1...", "amount": 100000 }, "bond_amount": 100000,
   "votes": 144, "deadline": 3651,
   "proposed": { "height": 3363, "hash": "...", "timestamp": 1798029980, "txid": "..." },
@@ -74,7 +74,7 @@ Votes aren't written in blocks, only their effect is known. So a downvote on can
 
 ### `drivechain_info`
 
-Each of its `slots` has `totals` since genesis: `balance`, `deposits` (how many) and `deposited` (coins), `proposals`, `bonds` (coins they brought), `payouts` (how many) and `paid` (coins, without bonds), `bonds_returned` and `dropped`. The coins always add up:
+Each of its `slots` has `totals` since genesis: `balance`, `deposits` (how many) and `deposited` (coins credited, after fees), `proposals`, `bonds` (coins they brought), `payouts` (how many) and `paid` (coins that left the slot for them, miner fees included and bonds not), `bonds_returned` and `dropped`. The coins always add up:
 
 ```text
 deposited + bonds = paid + bonds_returned + balance + approved but not paid yet
