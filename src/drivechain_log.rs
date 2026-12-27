@@ -297,7 +297,7 @@ mod tests {
     fn announcements_show_what_they_ask_for() {
         let deposit = TaggedKey::Deposit {
             slot: 1,
-            dest: [0xd1; 32],
+            dest: [0xd1; crate::drivechain::DEST_LEN],
             fee: 70,
         }
         .output(None);
@@ -336,7 +336,7 @@ mod tests {
             lines[0],
             format!(
                 "announced deposit: slot=1 amount=50000 fee=70 dest={}",
-                "d1".repeat(32)
+                "d1".repeat(crate::drivechain::DEST_LEN)
             )
         );
         assert!(lines[1].starts_with("announced peg-out proposal: slot=2 bundle="));

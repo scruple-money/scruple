@@ -8,7 +8,7 @@ use scruple::chain::{now_unix_secs, ChainError, ChainState, TemplateOptions};
 use scruple::crypto::{address_hash_from_pubkey, generate_keypair_from_seed, sign_message, Hash32};
 use scruple::drivechain::{
     initial_state, Bundle, Candidate, DrivechainState, LocalVote, Owed, TaggedKey, TaggedOutput,
-    MAX_CANDIDATES, PROPOSAL_BOND, SLOTS,
+    DEST_LEN, MAX_CANDIDATES, PROPOSAL_BOND, SLOTS,
 };
 use scruple::drivechain_history::{BlockHistory, Cast, EventKind, Refunded, SlotTotals};
 use scruple::params::{
@@ -260,7 +260,7 @@ fn drivechain_full_lifecycle_on_devnet() {
     // Height 5: deposit 1 XSL into slot 2 (a coinbase paid straight to the deposit address).
     let depo = TaggedKey::Deposit {
         slot: 2,
-        dest: [0xd5; 32],
+        dest: [0xd5; DEST_LEN],
         fee: 0,
     };
     chain.drivechain_register(depo.output(None));
@@ -299,7 +299,7 @@ fn drivechain_full_lifecycle_on_devnet() {
     let id = hex::encode(single(&receiver).id());
     let (votes, events) = logged(&mut chain);
     assert_eq!(votes, format!("2:up:{}..(1/10)", &id[..12]));
-    let dest = "d5".repeat(32);
+    let dest = "d5".repeat(DEST_LEN);
     assert_eq!(
         events[0],
         format!("deposit: slot=2 amount=100000000 dest={dest}")
@@ -621,7 +621,7 @@ fn drivechain_state_follows_reorgs() {
     let m = miner();
     let depo = TaggedKey::Deposit {
         slot: 1,
-        dest: [0x42; 32],
+        dest: [0x42; DEST_LEN],
         fee: 0,
     };
 
@@ -713,7 +713,7 @@ fn drivechain_announcements_let_any_miner_include_outputs() {
     };
     let depo = TaggedKey::Deposit {
         slot: 3,
-        dest: [0xd3; 32],
+        dest: [0xd3; DEST_LEN],
         fee: 0,
     };
     let tx = spend(
@@ -1005,7 +1005,7 @@ fn approved_peg_out(chain: &mut ChainState, m: &Miner, pow: &mut RandomXEngine) 
     mine(chain, m, pow); // h4
     let depo = TaggedKey::Deposit {
         slot: 2,
-        dest: [0xd5; 32],
+        dest: [0xd5; DEST_LEN],
         fee: 0,
     };
     chain.drivechain_register(depo.output(None));
@@ -1217,7 +1217,7 @@ fn bundled_peg_outs_are_announced_voted_and_paid_together() {
     mine(&mut chain, &m, &mut pow); // h4
     let depo = TaggedKey::Deposit {
         slot: 2,
-        dest: [0xd5; 32],
+        dest: [0xd5; DEST_LEN],
         fee: 0,
     };
     chain.drivechain_register(depo.output(None));
@@ -1620,7 +1620,7 @@ fn bootstrapped(m: &Miner, mut outputs: Vec<Output>, pow: &mut RandomXEngine) ->
 fn deposit(slot: u8, dest: u8) -> TaggedOutput {
     TaggedKey::Deposit {
         slot,
-        dest: [dest; 32],
+        dest: [dest; DEST_LEN],
         fee: 0,
     }
     .output(None)
@@ -2412,10 +2412,10 @@ fn a_heavier_branch_with_a_broken_treasury_tx_does_not_reorg_the_honest_chain() 
 fn fees_go_to_the_miner_that_includes_the_deposit_or_pays_the_peg_out() {
     let mut pow = RandomXEngine::new();
     let m = miner();
-    let depo = |fee: u64| {
+    let depo = |fee: u32| {
         TaggedKey::Deposit {
             slot: 1,
-            dest: [0xd1; 32],
+            dest: [0xd1; DEST_LEN],
             fee,
         }
         .output(None)
@@ -2574,7 +2574,7 @@ fn a_flood_of_deposits_does_not_stall_votes_or_the_treasury() {
     // So is a deposit to another slot, which pays a fee.
     let paying = TaggedKey::Deposit {
         slot: 2,
-        dest: [0xd2; 32],
+        dest: [0xd2; DEST_LEN],
         fee: 500,
     }
     .output(None);

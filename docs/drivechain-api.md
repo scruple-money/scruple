@@ -30,6 +30,8 @@ Every event has a `kind`, a `slot` and a `txid`, which is `null` for what the bl
 
 `bond` is who gets the bond back, `{receiver, amount}`, or `null` if nobody does. `bond_amount` is what the proposal's output carried.
 
+`dest` is always 74 bytes of hex. Scruple doesn't interpret it: shorter destinations are padded with zeros at the end, and each sidechain should reject those whose padding isn't zero.
+
 An output that was funded but neither announced nor refunded is not here: until it is spent, nobody can tell it from any other output.
 
 **A bundle id is only who gets paid, how much and with what fees.** Sidechains should check the fees of a bundle before supporting it: the same payouts with a bigger fee are another bundle, which pays its receivers less. The same bundle can be proposed for several slots, and again for the same slot after it was dropped, so always show the slot next to it. `(slot, proposed.height)` identifies a single proposal.

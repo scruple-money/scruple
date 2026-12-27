@@ -322,7 +322,7 @@ fn drivechain_deposits_votes_withdrawals_and_refunds_across_nodes() {
     );
     let dep1 = a.call(
         "drivechain_deposit",
-        serde_json::json!({ "slot": 1, "dest": "d1".repeat(32), "refund_key": user_refund }),
+        serde_json::json!({ "slot": 1, "dest": "d1".repeat(74), "refund_key": user_refund }),
     );
     pay(
         &a,
@@ -769,7 +769,7 @@ fn check_history(node: &Node, paid_to: Hash32) {
     assert_eq!(empty["slots"][0]["paid"], 40_000_000);
     let block = node.call("drivechain_block", serde_json::json!({ "height": 6 }));
     let slot1 = SlotBlock::from_json(&block, 1).unwrap();
-    assert_eq!(slot1.deposits, [([0xd1; 32], 30_000_000)]);
+    assert_eq!(slot1.deposits, [([0xd1; 74], 30_000_000)]);
     let info = node.info();
     for (i, s) in info["slots"].as_array().unwrap().iter().enumerate() {
         assert_eq!(s["totals"]["balance"], s["balance"], "slot {i}");
@@ -777,6 +777,18 @@ fn check_history(node: &Node, paid_to: Hash32) {
     assert_eq!(slot(&info, 0)["totals"]["dropped"], 1);
 
     for (method, bad) in [
+        (
+            "drivechain_deposit",
+            serde_json::json!({ "slot": 0, "dest": "d1".repeat(75) }),
+        ),
+        (
+            "drivechain_deposit",
+            serde_json::json!({ "slot": 0, "dest": "" }),
+        ),
+        (
+            "drivechain_deposit",
+            serde_json::json!({ "slot": 0, "dest": "d1", "fee": 1u64 << 32 }),
+        ),
         ("drivechain_block", serde_json::json!({})),
         ("drivechain_block", serde_json::json!({ "height": 9_999 })),
         (

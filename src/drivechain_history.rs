@@ -10,8 +10,8 @@
 use crate::codec::{CodecError, CodecResult, Decoder, Encoder};
 use crate::crypto::Hash32;
 use crate::drivechain::{
-    auth_tagged_key, bond_refund, initial_state, is_refund_spend, read_bond, write_bond, Bundle,
-    Candidate, DrivechainState, TaggedOutput, KICK_AGE, SLOTS,
+    auth_tagged_key, bond_refund, initial_state, is_refund_spend, pad_deposit_dest, read_bond,
+    write_bond, Bundle, Candidate, DepositDest, DrivechainState, TaggedOutput, KICK_AGE, SLOTS,
 };
 use crate::params::NetworkParams;
 use crate::types::{Block, OutPoint, Output, Utxo};
@@ -40,7 +40,7 @@ impl DropReason {
 /// What a refunded output would have been, had a treasury tx included it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refunded {
-    Deposit(Hash32),
+    Deposit(DepositDest),
     Proposal(Bundle),
 }
 
@@ -50,7 +50,7 @@ pub enum EventKind {
     /// Coins entered the slot for a sidechain destination. `amount` is what the slot was credited,
     /// after the miner took `fee`.
     Deposit {
-        dest: Hash32,
+        dest: DepositDest,
         amount: u64,
         fee: u64,
         outpoint: OutPoint,
@@ -406,7 +406,7 @@ impl BlockHistory {
         enc.write_varint(self.events.len() as u64);
         for e in &self.events {
             enc.write_u8(match e.kind {
-                EventKind::Deposit { fee: 1.., .. } => TAG_DEPOSIT_WITH_FEE,
+                EventKind::Deposit { .. } => TAG_DEPOSIT,
                 _ => e.kind.tag(),
             });
             enc.write_u8(e.slot);
@@ -496,8 +496,15 @@ impl BlockHistory {
     }
 }
 
-/// Stored tag of a deposit followed by its fee. Those without one are stored as before fees existed.
-const TAG_DEPOSIT_WITH_FEE: u8 = 7;
+/// Stored tags of deposits with a 32-byte destination, without and with a fee. Only read.
+const TAG_OLD_DEPOSIT: u8 = 0;
+const TAG_OLD_DEPOSIT_WITH_FEE: u8 = 7;
+const TAG_DEPOSIT: u8 = 8;
+
+fn read_old_dest(dec: &mut Decoder<'_>) -> CodecResult<DepositDest> {
+    let dest = dec.read_array::<32>()?;
+    Ok(pad_deposit_dest(&dest).expect("it fits"))
+}
 
 fn encode_kind(enc: &mut Encoder, kind: &EventKind) {
     match kind {
@@ -510,9 +517,7 @@ fn encode_kind(enc: &mut Encoder, kind: &EventKind) {
             enc.write_bytes(dest);
             enc.write_varint(*amount);
             outpoint.encode(enc);
-            if *fee > 0 {
-                enc.write_varint(*fee);
-            }
+            enc.write_varint(*fee);
         }
         EventKind::Proposed {
             bundle,
@@ -563,7 +568,7 @@ fn encode_kind(enc: &mut Encoder, kind: &EventKind) {
         } => {
             match what {
                 Refunded::Deposit(dest) => {
-                    enc.write_u8(0);
+                    enc.write_u8(2);
                     enc.write_bytes(dest);
                 }
                 Refunded::Proposal(bundle) => {
@@ -579,13 +584,16 @@ fn encode_kind(enc: &mut Encoder, kind: &EventKind) {
 
 fn decode_kind(dec: &mut Decoder<'_>, tag: u8) -> CodecResult<EventKind> {
     Ok(match tag {
-        0 | TAG_DEPOSIT_WITH_FEE => EventKind::Deposit {
-            dest: dec.read_array::<32>()?,
+        TAG_OLD_DEPOSIT | TAG_OLD_DEPOSIT_WITH_FEE | TAG_DEPOSIT => EventKind::Deposit {
+            dest: match tag {
+                TAG_DEPOSIT => dec.read_array()?,
+                _ => read_old_dest(dec)?,
+            },
             amount: dec.read_varint()?,
             outpoint: OutPoint::decode(dec)?,
             fee: match tag {
-                TAG_DEPOSIT_WITH_FEE => dec.read_varint()?,
-                _ => 0,
+                TAG_OLD_DEPOSIT => 0,
+                _ => dec.read_varint()?,
             },
         },
         1 => EventKind::Proposed {
@@ -620,7 +628,8 @@ fn decode_kind(dec: &mut Decoder<'_>, tag: u8) -> CodecResult<EventKind> {
         },
         6 => EventKind::Refunded {
             what: match dec.read_u8()? {
-                0 => Refunded::Deposit(dec.read_array::<32>()?),
+                0 => Refunded::Deposit(read_old_dest(dec)?),
+                2 => Refunded::Deposit(dec.read_array()?),
                 _ => Refunded::Proposal(Bundle::decode(dec)?),
             },
             amount: dec.read_varint()?,
@@ -776,8 +785,9 @@ pub struct SlotBlock {
     pub prev_hash: Hash32,
     pub timestamp: u64,
     /// `(sidechain destination, grains)` of every deposit, in the treasury tx's input order. The
-    /// grains are what the slot was credited, after the miner fee.
-    pub deposits: Vec<(Hash32, u64)>,
+    /// grains are what the slot was credited, after the miner fee. Any 74 bytes can be a
+    /// destination, so the sidechain must check all of them, including the padding.
+    pub deposits: Vec<(DepositDest, u64)>,
     /// `(receiver, fee)` of every payout of the slot's peg-outs. The receiver's amount is what left
     /// the slot; it got that minus the fee, which it should have agreed to. Bonds and other slots'
     /// peg-outs are not here, even if they pay the same address the same amount.
@@ -788,6 +798,9 @@ impl SlotBlock {
     /// `None` if `v` isn't a well-formed reply: never read that as nothing having happened.
     pub fn from_json(v: &serde_json::Value, slot: u8) -> Option<Self> {
         let hash = |v: &serde_json::Value| -> Option<Hash32> {
+            hex::decode(v.as_str()?).ok()?.try_into().ok()
+        };
+        let dest = |v: &serde_json::Value| -> Option<DepositDest> {
             hex::decode(v.as_str()?).ok()?.try_into().ok()
         };
         let mut b = Self {
@@ -804,7 +817,7 @@ impl SlotBlock {
                 continue;
             }
             match kind {
-                "deposit" => b.deposits.push((hash(&e["dest"])?, e["amount"].as_u64()?)),
+                "deposit" => b.deposits.push((dest(&e["dest"])?, e["amount"].as_u64()?)),
                 "paid" => {
                     for r in e["receivers"].as_array()? {
                         let (version, h) =
@@ -825,7 +838,7 @@ impl SlotBlock {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::drivechain::TaggedKey;
+    use crate::drivechain::{TaggedKey, DEST_LEN};
     use crate::params::Network;
     use crate::types::{BlockHeader, Transaction, TxAuth};
 
@@ -870,13 +883,13 @@ mod tests {
         let refund = Some(Output::new_v1([9; 32], 100_000));
         [
             EventKind::Deposit {
-                dest: [3; 32],
+                dest: [3; DEST_LEN],
                 amount: 5_000,
                 fee: 0,
                 outpoint,
             },
             EventKind::Deposit {
-                dest: [3; 32],
+                dest: [3; DEST_LEN],
                 amount: 5_000,
                 fee: 300,
                 outpoint,
@@ -907,7 +920,7 @@ mod tests {
                 votes: 4,
             },
             EventKind::Refunded {
-                what: Refunded::Deposit([4; 32]),
+                what: Refunded::Deposit([4; DEST_LEN]),
                 amount: 7,
                 outpoint,
             },
@@ -961,6 +974,49 @@ mod tests {
         assert_eq!(BlockHistory::decode_votes(&bytes).unwrap(), votes);
     }
 
+    #[test]
+    fn deposits_stored_with_short_destinations_are_padded() {
+        let outpoint = OutPoint {
+            height: 9,
+            tx_index: 1,
+            out_index: 2,
+        };
+        let padded = pad_deposit_dest(&[3; 32]).unwrap();
+        for (tag, fee) in [(TAG_OLD_DEPOSIT, 0), (TAG_OLD_DEPOSIT_WITH_FEE, 300)] {
+            let mut enc = Encoder::new();
+            enc.write_bytes(&[3; 32]);
+            enc.write_varint(5_000);
+            outpoint.encode(&mut enc);
+            if fee > 0 {
+                enc.write_varint(fee);
+            }
+            let bytes = enc.into_bytes();
+            let dec = &mut Decoder::new(&bytes);
+            let kind = EventKind::Deposit {
+                dest: padded,
+                amount: 5_000,
+                fee,
+                outpoint,
+            };
+            assert_eq!(decode_kind(dec, tag).unwrap(), kind);
+            dec.ensure_eof().unwrap();
+        }
+        let mut enc = Encoder::new();
+        enc.write_u8(0);
+        enc.write_bytes(&[3; 32]);
+        enc.write_varint(7);
+        outpoint.encode(&mut enc);
+        let kind = EventKind::Refunded {
+            what: Refunded::Deposit(padded),
+            amount: 7,
+            outpoint,
+        };
+        assert_eq!(
+            decode_kind(&mut Decoder::new(&enc.into_bytes()), 6).unwrap(),
+            kind
+        );
+    }
+
     /// A tx spending `inputs`, each to its own output of 1 grain.
     fn tx(
         inputs: &[(OutPoint, &TaggedOutput)],
@@ -995,7 +1051,7 @@ mod tests {
         let deposit = |slot, refund| {
             TaggedKey::Deposit {
                 slot,
-                dest: [slot; 32],
+                dest: [slot; DEST_LEN],
                 fee: 3,
             }
             .output(refund)
@@ -1156,7 +1212,7 @@ mod tests {
         };
         let deposit = |slot| {
             serde_json::json!({
-                "kind": "deposit", "slot": slot, "dest": "0a".repeat(32), "amount": 9,
+                "kind": "deposit", "slot": slot, "dest": "0a".repeat(DEST_LEN), "amount": 9,
             })
         };
         let mut v = serde_json::json!({
@@ -1166,7 +1222,7 @@ mod tests {
         let b = SlotBlock::from_json(&v, 2).unwrap();
         assert_eq!((b.height, b.timestamp), (5, 77));
         assert_eq!(b.payouts, [(Output::new_v1([7; 32], 1_000), 0)]);
-        assert_eq!(b.deposits, [([10; 32], 9)]);
+        assert_eq!(b.deposits, [([10; DEST_LEN], 9)]);
         assert!(SlotBlock::from_json(&v, 1).unwrap().payouts.is_empty());
         v["events"][2]["receivers"][0]["fee"] = 40.into();
         let b = SlotBlock::from_json(&v, 2).unwrap();

@@ -50,6 +50,20 @@ use crate::params::{
 };
 use crate::types::{OutPoint, Output, Transaction, TxAuth, Utxo};
 
+/// Size of a deposit's sidechain destination. What it means is up to the sidechain.
+pub const DEST_LEN: usize = 74;
+pub type DepositDest = [u8; DEST_LEN];
+
+/// `bytes` padded with zeros, or `None` if there are none or too many.
+pub fn pad_deposit_dest(bytes: &[u8]) -> Option<DepositDest> {
+    let mut dest = [0; DEST_LEN];
+    if bytes.is_empty() {
+        return None;
+    }
+    dest.get_mut(..bytes.len())?.copy_from_slice(bytes);
+    Some(dest)
+}
+
 /// Number of fixed sidechain slots.
 pub const SLOTS: usize = 6;
 /// Live peg-out candidates a slot can hold at once.
@@ -248,10 +262,14 @@ pub enum TaggedKey {
         receiver: Output,
         fee: u64,
     },
-    /// `DC_D | slot | sidechain_dest[32] | fee u64le | 0-pad`
+    /// `DC_D | slot | sidechain_dest[74] | fee u32le`
     ///
     /// The slot is credited the output's amount minus `fee`.
-    Deposit { slot: u8, dest: Hash32, fee: u64 },
+    Deposit {
+        slot: u8,
+        dest: DepositDest,
+        fee: u32,
+    },
     /// `DC_S | state_hash[32] | 0-pad`
     State { state_hash: Hash32 },
 }
@@ -275,8 +293,8 @@ impl TaggedKey {
             TaggedKey::Deposit { slot, dest, fee } => {
                 k[..4].copy_from_slice(&TAG_D);
                 k[4] = *slot;
-                k[5..37].copy_from_slice(dest);
-                k[37..45].copy_from_slice(&fee.to_le_bytes());
+                k[5..79].copy_from_slice(dest);
+                k[79..].copy_from_slice(&fee.to_le_bytes());
             }
             TaggedKey::State { state_hash } => {
                 k[..4].copy_from_slice(&TAG_S);
@@ -313,8 +331,8 @@ impl TaggedKey {
         } else if tag == TAG_D {
             TaggedKey::Deposit {
                 slot: k[4],
-                dest: k[5..37].try_into().unwrap(),
-                fee: u64::from_le_bytes(k[37..45].try_into().unwrap()),
+                dest: k[5..79].try_into().unwrap(),
+                fee: u32::from_le_bytes(k[79..].try_into().unwrap()),
             }
         } else if tag == TAG_S {
             TaggedKey::State {
@@ -328,8 +346,9 @@ impl TaggedKey {
 
     /// Whether `k` is a withdraw/deposit key, which may only be revealed inside the treasury tx.
     pub fn is_restricted(k: &[u8; PK_LEN]) -> bool {
-        // A full canonical parse, not a prefix test: a real pubkey starts with a 4-byte tag with
-        // probability 2^-32, but also matching the zero padding is negligible.
+        // A real pubkey looks like a deposit key with probability 2^-37. That is harmless, since
+        // it only matters next to `K`, where the only real key is a refund key, and those are
+        // checked by `is_valid_refund_key`.
         matches!(
             Self::parse(k),
             Some(TaggedKey::Withdraw { .. } | TaggedKey::Deposit { .. })
@@ -439,9 +458,9 @@ impl TaggedOutput {
     }
 
     /// The destination and miner fee of a deposit.
-    pub fn deposit(&self) -> Option<(Hash32, u64)> {
+    pub fn deposit(&self) -> Option<(DepositDest, u64)> {
         match self.keys.first()? {
-            TaggedKey::Deposit { dest, fee, .. } => Some((*dest, *fee)),
+            TaggedKey::Deposit { dest, fee, .. } => Some((*dest, u64::from(*fee))),
             _ => None,
         }
     }
@@ -1448,7 +1467,7 @@ mod tests {
         };
         let depo = TaggedKey::Deposit {
             slot: 5,
-            dest: [9u8; 32],
+            dest: [9u8; DEST_LEN],
             fee: 0,
         };
         let stat = TaggedKey::State {
@@ -1473,6 +1492,27 @@ mod tests {
         assert!(TaggedKey::is_restricted(&cand.to_key()));
         assert!(TaggedKey::is_restricted(&depo.to_key()));
         assert!(!TaggedKey::is_restricted(&stat.to_key()));
+    }
+
+    #[test]
+    fn deposit_keys_carry_any_destination() {
+        // Up to 32 bytes and without a fee, keys are those of the previous format.
+        let mut old = [0u8; PK_LEN];
+        old[..4].copy_from_slice(&TAG_D);
+        old[4] = 2;
+        old[5..37].fill(9);
+        let key = |dest, fee| TaggedKey::Deposit { slot: 2, dest, fee };
+        assert_eq!(key(pad_deposit_dest(&[9; 32]).unwrap(), 0).to_key(), old);
+
+        let full = key(std::array::from_fn(|i| i as u8 + 1), 0x0403_0201);
+        let k = full.to_key();
+        assert_eq!((k[5], k[78]), (1, 74));
+        assert_eq!(k[79..], [1, 2, 3, 4]);
+        assert_eq!(TaggedKey::parse(&k), Some(full));
+
+        assert!(pad_deposit_dest(&[1; DEST_LEN]).is_some());
+        assert!(pad_deposit_dest(&[1; DEST_LEN + 1]).is_none());
+        assert!(pad_deposit_dest(&[]).is_none());
     }
 
     /// The space of a block with an empty mempool.
@@ -1500,11 +1540,11 @@ mod tests {
         prev.treasury = Some(op(0));
         let treasury = utxo(prev.committed_key().address());
         // Two deposits without a fee, two with one, and the proposal, all to different slots.
-        let deposits = [(1u8, 0u64), (2, 700), (3, 0), (4, 7_000)];
+        let deposits = [(1u8, 0u32), (2, 700), (3, 0), (4, 7_000)];
         let mut pending: Vec<PendingInput> = deposits
             .into_iter()
             .map(|(slot, fee)| {
-                let dest = [slot; 32];
+                let dest = [slot; DEST_LEN];
                 let output = TaggedKey::Deposit { slot, dest, fee }.output(None);
                 PendingInput {
                     outpoint: op(slot.into()),
@@ -1540,7 +1580,7 @@ mod tests {
             let fees: u64 = deposits
                 .iter()
                 .filter(|(slot, _)| tx.inputs.contains(&op((*slot).into())))
-                .map(|(_, fee)| fee)
+                .map(|(_, fee)| u64::from(*fee))
                 .sum();
             let left = tx.inputs.len() as u64 * 100_000 - fees;
             assert_eq!(tx.outputs.iter().map(|o| o.amount).sum::<u64>(), left);
@@ -1574,7 +1614,7 @@ mod tests {
             out_index,
         };
         let deposit = |i: u32| {
-            let mut dest = [0u8; 32];
+            let mut dest = [0u8; DEST_LEN];
             dest[..4].copy_from_slice(&i.to_le_bytes());
             TaggedKey::Deposit {
                 slot: 1,
@@ -1653,12 +1693,12 @@ mod tests {
             receiver: r(7, amount),
             fee,
         };
-        let deposit = |fee: u64| TaggedKey::Deposit {
+        let deposit = |fee: u32| TaggedKey::Deposit {
             slot: 3,
-            dest: [9; 32],
+            dest: [9; DEST_LEN],
             fee,
         };
-        for k in [withdraw(500, 499), deposit(1), deposit(u64::MAX)] {
+        for k in [withdraw(500, 499), deposit(1), deposit(u32::MAX)] {
             assert_eq!(TaggedKey::parse(&k.to_key()), Some(k.clone()));
             assert!(TaggedKey::is_restricted(&k.to_key()));
         }
@@ -1814,7 +1854,7 @@ mod tests {
         assert!(TaggedOutput::new(vec![w(1, 1), w(2, 2)], None).is_none());
         let d = TaggedKey::Deposit {
             slot: 1,
-            dest: [0u8; 32],
+            dest: [0u8; DEST_LEN],
             fee: 0,
         };
         assert!(TaggedOutput::new(vec![w(1, 1), d.clone()], None).is_none());

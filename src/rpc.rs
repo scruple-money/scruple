@@ -17,7 +17,9 @@ use crate::crypto::{
     format_address, format_address_bech32m, parse_address, parse_address_for_network,
     parse_address_with_network, validate_public_key_curve, Hash32, PK_LEN,
 };
-use crate::drivechain::{self, Bundle, LocalVote, TaggedKey, TaggedOutput, SLOTS};
+use crate::drivechain::{
+    self, pad_deposit_dest, Bundle, LocalVote, TaggedKey, TaggedOutput, DEST_LEN, SLOTS,
+};
 use crate::drivechain_history::{
     Cast, Event, EventKind, Pegout, PegoutStatus, PegoutTracker, Refunded, SlotTotals, SlotVote,
 };
@@ -1945,18 +1947,23 @@ fn drivechain_rpc(ctx: &Arc<NodeContext>, method: &str, params: &serde_json::Val
                 Err(e) => return err_resp(e),
             };
             let dest = match params.get("dest").and_then(|v| v.as_str()) {
-                Some(d) => match parse_hash32_hex(d, "dest") {
-                    Ok(h) => h,
-                    Err(e) => return err_resp(e),
+                Some(d) => match hex::decode(d).ok().and_then(|d| pad_deposit_dest(&d)) {
+                    Some(d) => d,
+                    None => {
+                        return err_resp(format!("'dest' must be 1 to {DEST_LEN} bytes of hex"))
+                    }
                 },
-                None => return err_resp("missing 'dest' (64-char hex sidechain destination)"),
+                None => return err_resp("missing 'dest' (hex sidechain destination)"),
             };
             let refund = match parse_refund_key(params) {
                 Ok(r) => r,
                 Err(e) => return err_resp(e),
             };
-            let fee = match parse_drivechain_fee(params) {
-                Ok(f) => f,
+            let fee = match parse_drivechain_fee(params).map(u32::try_from) {
+                Ok(Ok(f)) => f,
+                Ok(Err(_)) => {
+                    return err_resp(format!("a deposit's 'fee' is at most {} grains", u32::MAX))
+                }
                 Err(e) => return err_resp(e),
             };
             let key = TaggedKey::Deposit { slot, dest, fee };

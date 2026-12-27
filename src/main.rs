@@ -447,13 +447,14 @@ enum DrivechainAction {
         /// Sidechain slot (0-5)
         #[arg(long)]
         slot: u8,
-        /// 64-char hex sidechain destination the deposit is credited to
+        /// Hex sidechain destination the deposit is credited to, up to 74 bytes in the format that
+        /// the sidechain expects. Shorter ones are padded with zeros
         #[arg(long)]
         dest: String,
         /// Grains taken from the deposit for the miner that includes it. Miners prefer the deposits
         /// that pay more. It is part of the address, so it can't be changed later
         #[arg(long, default_value_t = 0)]
-        fee: u64,
+        fee: u32,
         /// Don't let a wallet key take the deposit back before it is added to the drivechain state
         #[arg(long)]
         no_refund: bool,
