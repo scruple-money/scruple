@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `SharedVerifier::prepare_dataset` builds a full RandomX dataset for one seed, so a pool with about 2 GB to spare verifies shares several times faster. Other seeds, and callers that never prepare a dataset, stay in light mode.
+
 ## [0.1.2] - 2026-12-29
 
 Major feature and security hardening release introducing automatic background HD wallet rescans, decentralization-first mining pool directory integration, unified QR code and camera scanning across on-chain and eCash flows, Bech32m-standardized GUI address display, SIP-0003 deterministic sub-seed wallets, deterministic eCash sent-token recovery, Lightning-compatible SHA-256 HTLC eCash locks, and 31 security audit remediations (no L1 consensus changes; fully backward-compatible with existing nodes and eCash mints).
