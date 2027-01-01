@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 
 use rand::rngs::OsRng;
@@ -548,64 +548,115 @@ fn hash_header_with_vm(vm: &RandomXVM, header: &BlockHeader) -> Result<Hash32, P
 /// unless `prepare_dataset` has built the full dataset (about 2 GB) for the seed being hashed.
 ///
 /// One light cache (about 256 MiB) is kept per seed, at most two seeds, least recently used
-/// evicted. Every `hash_header` call builds its own short lived `RandomXVM` on the shared cache
-/// and drops it when done, so threads never share a VM.
+/// evicted. Every `hash_header` call builds its own short lived `RandomXVM` on the prepared
+/// dataset (when matching `seed`) or shared cache and drops it when done, so threads never share
+/// a VM.
 ///
-/// The first call for a new seed builds its cache while holding the internal lock, which blocks
-/// every other caller until it is done. Only pass seeds derived from validated chain state
-/// (`ChainState::randomx_seed_for` of a known header), never a seed taken from untrusted input.
+/// The first call for a new seed builds its cache while holding the internal cache lock, which
+/// blocks other light-mode callers until it is done. Only pass seeds derived from validated chain
+/// state (`ChainState::randomx_seed_for` of a known header), never a seed taken from untrusted
+/// input.
 pub struct SharedVerifier {
-    flags: RandomXFlag,
-    dataset: Mutex<Option<(Hash32, SharedDataset)>>,
-    dataset_build: Mutex<()>,
-    caches: Mutex<Vec<(Hash32, SharedCache)>>,
-    cache_builds: AtomicU64,
+    inner: SharedVerifierInner<RealRxBackend>,
 }
 
 impl SharedVerifier {
     pub fn new() -> Self {
         Self {
-            flags: recommended_flags(),
-            dataset: Mutex::new(None),
+            inner: SharedVerifierInner::new(recommended_flags(), RealRxBackend),
+        }
+    }
+
+    pub fn cache_builds(&self) -> u64 {
+        self.inner.cache_builds()
+    }
+
+    /// Returns the seed that currently has a prepared full (~2 GB) dataset, or `None` while in
+    /// light mode or while a replacement dataset is being built.
+    pub fn dataset_seed(&self) -> Option<Hash32> {
+        self.inner.dataset_seed()
+    }
+
+    /// Build and install the full (~2 GB) RandomX dataset for `seed` so subsequent
+    /// [`Self::hash_header`] and [`Self::verify_header`] calls for `seed` run in full-memory mode.
+    ///
+    /// - Calling again with the currently active `seed` is a no-op.
+    /// - Replacing an existing dataset drains in-flight full-dataset hashes and releases the old
+    ///   dataset outside the dataset lock before allocating the new one, so peak dataset memory
+    ///   does not double at a seed change.
+    /// - Concurrent `hash_header` calls are not blocked while the dataset is building and continue
+    ///   verifying in light mode; concurrent `prepare_dataset` calls are serialized.
+    /// - If dataset allocation fails, any previous dataset has already been released and
+    ///   [`Self::dataset_seed`] returns `None` while verification continues in light mode.
+    /// - Only pass seeds derived from validated chain state, never untrusted input.
+    pub fn prepare_dataset(&self, seed: Hash32) -> Result<(), PowError> {
+        self.inner.prepare_dataset(seed)
+    }
+
+    /// RandomX hash of `header` under `seed`, identical to `RandomXEngine::hash_header`.
+    pub fn hash_header(&self, seed: Hash32, header: &BlockHeader) -> Result<Hash32, PowError> {
+        self.inner.hash_header(seed, header)
+    }
+
+    pub fn verify_header(&self, seed: Hash32, header: &BlockHeader) -> Result<bool, PowError> {
+        let hash = self.hash_header(seed, header)?;
+        hash_meets_target(&hash, header.target_bits)
+    }
+}
+
+struct SharedVerifierInner<B: VerifierBackend> {
+    flags: RandomXFlag,
+    backend: B,
+    dataset: RwLock<Option<(Hash32, B::Dataset)>>,
+    dataset_build: Mutex<()>,
+    caches: Mutex<Vec<(Hash32, B::Cache)>>,
+    cache_builds: AtomicU64,
+}
+
+impl<B: VerifierBackend> SharedVerifierInner<B> {
+    fn new(flags: RandomXFlag, backend: B) -> Self {
+        Self {
+            flags,
+            backend,
+            dataset: RwLock::new(None),
             dataset_build: Mutex::new(()),
             caches: Mutex::new(Vec::with_capacity(MAX_CACHED_RANDOMX_VMS)),
             cache_builds: AtomicU64::new(0),
         }
     }
 
-    pub fn cache_builds(&self) -> u64 {
+    fn cache_builds(&self) -> u64 {
         self.cache_builds.load(Ordering::Relaxed)
     }
 
-    pub fn dataset_seed(&self) -> Option<Hash32> {
-        let dataset = self.dataset.lock().unwrap_or_else(|e| e.into_inner());
+    fn dataset_seed(&self) -> Option<Hash32> {
+        let dataset = self.dataset.read().unwrap_or_else(|e| e.into_inner());
         dataset.as_ref().map(|(seed, _)| *seed)
     }
 
-    pub fn prepare_dataset(&self, seed: Hash32) -> Result<(), PowError> {
+    fn prepare_dataset(&self, seed: Hash32) -> Result<(), PowError> {
         let _building = self.dataset_build.lock().unwrap_or_else(|e| e.into_inner());
         if self.dataset_seed() == Some(seed) {
             return Ok(());
         }
         let cache = self.cache_for(seed)?;
-        self.dataset
-            .lock()
+        // Drain in-flight full-dataset hashes via the write lock, then unlock before dropping the
+        // previous dataset so `munmap` does not hold the lock and the old ~2 GB allocation is
+        // guaranteed to be freed before allocating the replacement.
+        let prev = self
+            .dataset
+            .write()
             .unwrap_or_else(|e| e.into_inner())
             .take();
-        let built = RealRxBackend.alloc_dataset(self.flags | RandomXFlag::FLAG_FULL_MEM, &cache)?;
-        *self.dataset.lock().unwrap_or_else(|e| e.into_inner()) = Some((seed, built));
+        drop(prev);
+        let built = self
+            .backend
+            .alloc_dataset(RandomXFlag::FLAG_DEFAULT, &cache)?;
+        *self.dataset.write().unwrap_or_else(|e| e.into_inner()) = Some((seed, built));
         Ok(())
     }
 
-    fn dataset_for(&self, seed: Hash32) -> Option<SharedDataset> {
-        let dataset = self.dataset.lock().unwrap_or_else(|e| e.into_inner());
-        dataset
-            .as_ref()
-            .filter(|(s, _)| *s == seed)
-            .map(|(_, d)| d.clone())
-    }
-
-    fn cache_for(&self, seed: Hash32) -> Result<SharedCache, PowError> {
+    fn cache_for(&self, seed: Hash32) -> Result<B::Cache, PowError> {
         let mut caches = self.caches.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(pos) = caches.iter().position(|(s, _)| *s == seed) {
             if pos > 0 {
@@ -614,7 +665,7 @@ impl SharedVerifier {
             }
             return Ok(caches[0].1.clone());
         }
-        let cache = RealRxBackend.alloc_cache(self.flags, &seed)?;
+        let cache = self.backend.alloc_cache(self.flags, &seed)?;
         self.cache_builds.fetch_add(1, Ordering::Relaxed);
         if caches.len() >= MAX_CACHED_RANDOMX_VMS {
             caches.pop();
@@ -623,26 +674,21 @@ impl SharedVerifier {
         Ok(cache)
     }
 
-    /// RandomX hash of `header` under `seed`, identical to `RandomXEngine::hash_header`.
-    pub fn hash_header(&self, seed: Hash32, header: &BlockHeader) -> Result<Hash32, PowError> {
-        if let Some(dataset) = self.dataset_for(seed) {
-            let vm = RandomXVM::new(
-                self.flags | RandomXFlag::FLAG_FULL_MEM,
-                None,
-                Some(dataset.0),
-            )
-            .map_err(|e| PowError::RandomX(e.to_string()))?;
-            return hash_header_with_vm(&vm, header);
+    fn hash_header(&self, seed: Hash32, header: &BlockHeader) -> Result<Hash32, PowError> {
+        {
+            let dataset = self.dataset.read().unwrap_or_else(|e| e.into_inner());
+            if let Some((s, d)) = dataset.as_ref() {
+                if *s == seed {
+                    return self.backend.hash_with_dataset(
+                        self.flags | RandomXFlag::FLAG_FULL_MEM,
+                        d,
+                        header,
+                    );
+                }
+            }
         }
         let cache = self.cache_for(seed)?;
-        let vm = RandomXVM::new(self.flags, Some(cache.0), None)
-            .map_err(|e| PowError::RandomX(e.to_string()))?;
-        hash_header_with_vm(&vm, header)
-    }
-
-    pub fn verify_header(&self, seed: Hash32, header: &BlockHeader) -> Result<bool, PowError> {
-        let hash = self.hash_header(seed, header)?;
-        hash_meets_target(&hash, header.target_bits)
+        self.backend.hash_with_cache(self.flags, &cache, header)
     }
 }
 
@@ -670,6 +716,22 @@ trait RxAllocBackend {
     ) -> Result<Self::Dataset, PowError>;
 }
 
+trait VerifierBackend: RxAllocBackend {
+    fn hash_with_cache(
+        &self,
+        flags: RandomXFlag,
+        cache: &Self::Cache,
+        header: &BlockHeader,
+    ) -> Result<Hash32, PowError>;
+
+    fn hash_with_dataset(
+        &self,
+        flags: RandomXFlag,
+        dataset: &Self::Dataset,
+        header: &BlockHeader,
+    ) -> Result<Hash32, PowError>;
+}
+
 struct RealRxBackend;
 
 impl RxAllocBackend for RealRxBackend {
@@ -689,6 +751,30 @@ impl RxAllocBackend for RealRxBackend {
         let dataset = RandomXDataset::new(flags, cache.0.clone(), 0)
             .map_err(|e| PowError::RandomX(e.to_string()))?;
         Ok(SharedDataset(dataset))
+    }
+}
+
+impl VerifierBackend for RealRxBackend {
+    fn hash_with_cache(
+        &self,
+        flags: RandomXFlag,
+        cache: &Self::Cache,
+        header: &BlockHeader,
+    ) -> Result<Hash32, PowError> {
+        let vm = RandomXVM::new(flags, Some(cache.0.clone()), None)
+            .map_err(|e| PowError::RandomX(e.to_string()))?;
+        hash_header_with_vm(&vm, header)
+    }
+
+    fn hash_with_dataset(
+        &self,
+        flags: RandomXFlag,
+        dataset: &Self::Dataset,
+        header: &BlockHeader,
+    ) -> Result<Hash32, PowError> {
+        let vm = RandomXVM::new(flags, None, Some(dataset.0.clone()))
+            .map_err(|e| PowError::RandomX(e.to_string()))?;
+        hash_header_with_vm(&vm, header)
     }
 }
 
@@ -2025,5 +2111,269 @@ mod tests {
             .unwrap();
         assert!(s1168.using_large_pages(RandomXMode::FullMemory));
         assert_eq!(b1168.tracker.lock().unwrap().in_use, 1168);
+    }
+
+    #[test]
+    fn shared_verifier_dataset_lifecycle_rotation_and_error_recovery() {
+        use std::sync::mpsc;
+
+        struct State {
+            live_datasets: usize,
+            peak_datasets: usize,
+            dataset_allocs: usize,
+            cache_hashes: usize,
+            dataset_hashes: usize,
+            fail_next_dataset: bool,
+            live_at_alloc_entry: Vec<usize>,
+            alloc_flags: Vec<RandomXFlag>,
+            dataset_vm_flags: Vec<RandomXFlag>,
+            hash_gate: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
+            alloc_gate: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
+        }
+
+        struct MockDataset {
+            seed: Hash32,
+            state: Arc<Mutex<State>>,
+        }
+
+        impl Drop for MockDataset {
+            fn drop(&mut self) {
+                let mut g = self.state.lock().unwrap();
+                g.live_datasets -= 1;
+            }
+        }
+
+        struct MockVerifierBackend {
+            state: Arc<Mutex<State>>,
+        }
+
+        impl MockVerifierBackend {
+            fn new() -> Self {
+                Self {
+                    state: Arc::new(Mutex::new(State {
+                        live_datasets: 0,
+                        peak_datasets: 0,
+                        dataset_allocs: 0,
+                        cache_hashes: 0,
+                        dataset_hashes: 0,
+                        fail_next_dataset: false,
+                        live_at_alloc_entry: Vec::new(),
+                        alloc_flags: Vec::new(),
+                        dataset_vm_flags: Vec::new(),
+                        hash_gate: None,
+                        alloc_gate: None,
+                    })),
+                }
+            }
+        }
+
+        impl RxAllocBackend for MockVerifierBackend {
+            type Cache = Hash32;
+            type Dataset = Arc<MockDataset>;
+
+            fn alloc_cache(
+                &self,
+                _flags: RandomXFlag,
+                seed: &Hash32,
+            ) -> Result<Self::Cache, PowError> {
+                Ok(*seed)
+            }
+
+            fn alloc_dataset(
+                &self,
+                flags: RandomXFlag,
+                cache: &Self::Cache,
+            ) -> Result<Self::Dataset, PowError> {
+                let gate = {
+                    let mut g = self.state.lock().unwrap();
+                    g.alloc_flags.push(flags);
+                    let live = g.live_datasets;
+                    g.live_at_alloc_entry.push(live);
+                    g.alloc_gate.take()
+                };
+                if let Some((entered_tx, release_rx)) = gate {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                }
+                let mut g = self.state.lock().unwrap();
+                if g.fail_next_dataset {
+                    g.fail_next_dataset = false;
+                    return Err(PowError::RandomX("simulated dataset OOM".into()));
+                }
+                g.dataset_allocs += 1;
+                g.live_datasets += 1;
+                g.peak_datasets = g.peak_datasets.max(g.live_datasets);
+                Ok(Arc::new(MockDataset {
+                    seed: *cache,
+                    state: Arc::clone(&self.state),
+                }))
+            }
+        }
+
+        impl VerifierBackend for MockVerifierBackend {
+            fn hash_with_cache(
+                &self,
+                _flags: RandomXFlag,
+                cache: &Self::Cache,
+                header: &BlockHeader,
+            ) -> Result<Hash32, PowError> {
+                self.state.lock().unwrap().cache_hashes += 1;
+                let mut out = *cache;
+                out[0] ^= header.nonce as u8;
+                Ok(out)
+            }
+
+            fn hash_with_dataset(
+                &self,
+                flags: RandomXFlag,
+                dataset: &Self::Dataset,
+                header: &BlockHeader,
+            ) -> Result<Hash32, PowError> {
+                // Hold a cloned Arc like `RandomXVM` does for the duration of hashing.
+                let _vm_ref = Arc::clone(dataset);
+                let gate = {
+                    let mut g = self.state.lock().unwrap();
+                    g.dataset_hashes += 1;
+                    g.dataset_vm_flags.push(flags);
+                    g.hash_gate.take()
+                };
+                if let Some((entered_tx, release_rx)) = gate {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                }
+                let mut out = _vm_ref.seed;
+                out[0] ^= header.nonce as u8;
+                Ok(out)
+            }
+        }
+
+        let mk_hdr = |nonce: u64| BlockHeader {
+            version: 1,
+            prev_hash: [0; 32],
+            merkle_root: [0; 32],
+            timestamp: 1_700_000_000,
+            target_bits: 0x207f_ffff,
+            nonce,
+        };
+
+        let backend = MockVerifierBackend::new();
+        let state = Arc::clone(&backend.state);
+        let verifier = Arc::new(SharedVerifierInner::new(
+            RandomXFlag::FLAG_JIT | RandomXFlag::FLAG_HARD_AES,
+            backend,
+        ));
+        let s1 = [1u8; 32];
+        let s2 = [2u8; 32];
+        let s3 = [3u8; 32];
+
+        // Starts in light mode with no dataset.
+        assert_eq!(verifier.dataset_seed(), None);
+        let h_light = verifier.hash_header(s1, &mk_hdr(5)).unwrap();
+        assert_eq!(state.lock().unwrap().cache_hashes, 1);
+        assert_eq!(state.lock().unwrap().dataset_hashes, 0);
+
+        // Preparing s1 builds one dataset with FLAG_DEFAULT (no VM-only FLAG_FULL_MEM) and
+        // routes s1 hashes to full-memory mode while other seeds stay in light mode.
+        verifier.prepare_dataset(s1).unwrap();
+        assert_eq!(verifier.dataset_seed(), Some(s1));
+        assert_eq!(verifier.hash_header(s1, &mk_hdr(5)).unwrap(), h_light);
+        let _ = verifier.hash_header(s2, &mk_hdr(5)).unwrap();
+        {
+            let g = state.lock().unwrap();
+            assert_eq!(g.dataset_allocs, 1);
+            assert_eq!(g.live_datasets, 1);
+            assert_eq!(g.dataset_hashes, 1);
+            assert_eq!(g.cache_hashes, 2);
+            assert_eq!(g.alloc_flags, vec![RandomXFlag::FLAG_DEFAULT]);
+            assert!(g.dataset_vm_flags[0].contains(RandomXFlag::FLAG_FULL_MEM));
+        }
+
+        // Calling prepare_dataset again with the active seed is a no-op.
+        verifier.prepare_dataset(s1).unwrap();
+        assert_eq!(state.lock().unwrap().dataset_allocs, 1);
+
+        // Rotate s1 -> s2 while a full-dataset hash on s1 is in flight AND pause mid-build:
+        // 1. In-flight hash on s1 must finish and drop its dataset reference BEFORE s2 allocates.
+        // 2. While s2 is building, `dataset_seed()` is None and `hash_header` stays unblocked
+        //    in light mode for both s1 and s2.
+        let (hash_entered_tx, hash_entered_rx) = mpsc::channel();
+        let (hash_release_tx, hash_release_rx) = mpsc::channel();
+        let (alloc_entered_tx, alloc_entered_rx) = mpsc::channel();
+        let (alloc_release_tx, alloc_release_rx) = mpsc::channel();
+        {
+            let mut g = state.lock().unwrap();
+            g.hash_gate = Some((hash_entered_tx, hash_release_rx));
+            g.alloc_gate = Some((alloc_entered_tx, alloc_release_rx));
+        }
+
+        let v_hash = Arc::clone(&verifier);
+        let inflight = thread::spawn(move || v_hash.hash_header(s1, &mk_hdr(9)).unwrap());
+        hash_entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("in-flight hash did not enter full-dataset path");
+
+        let v_prep = Arc::clone(&verifier);
+        let rotating = thread::spawn(move || v_prep.prepare_dataset(s2));
+
+        // While the in-flight full-dataset hash is still executing, rotation must NOT have
+        // started allocating the replacement dataset (which would double peak memory).
+        assert!(
+            alloc_entered_rx
+                .recv_timeout(Duration::from_millis(50))
+                .is_err(),
+            "prepare_dataset started allocating while an in-flight full-dataset hash held the old dataset"
+        );
+        assert_eq!(state.lock().unwrap().live_datasets, 1);
+
+        // Release the in-flight hash; rotation now drains it, drops s1's dataset, and enters
+        // alloc_dataset(s2) with live_datasets == 0.
+        hash_release_tx.send(()).unwrap();
+        let inflight_hash = inflight.join().unwrap();
+        assert_eq!(inflight_hash[0], s1[0] ^ 9);
+
+        alloc_entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("prepare_dataset did not enter alloc_dataset after drain");
+        assert_eq!(verifier.dataset_seed(), None);
+        {
+            let g = state.lock().unwrap();
+            assert_eq!(g.live_datasets, 0);
+            assert_eq!(*g.live_at_alloc_entry.last().unwrap(), 0);
+        }
+
+        // Light-mode hashing must proceed immediately while alloc_dataset(s2) is paused.
+        let h_during_s1 = verifier.hash_header(s1, &mk_hdr(3)).unwrap();
+        let h_during_s2 = verifier.hash_header(s2, &mk_hdr(4)).unwrap();
+        assert_eq!(h_during_s1[0], s1[0] ^ 3);
+        assert_eq!(h_during_s2[0], s2[0] ^ 4);
+
+        // Finish rotation to s2.
+        alloc_release_tx.send(()).unwrap();
+        rotating.join().unwrap().unwrap();
+        assert_eq!(verifier.dataset_seed(), Some(s2));
+        {
+            let g = state.lock().unwrap();
+            assert_eq!(g.live_datasets, 1);
+            assert_eq!(g.peak_datasets, 1);
+        }
+
+        // Concurrent prepare_dataset calls serialize without ever allocating two datasets at once.
+        let v_a = Arc::clone(&verifier);
+        let v_b = Arc::clone(&verifier);
+        let t_a = thread::spawn(move || v_a.prepare_dataset(s3));
+        let t_b = thread::spawn(move || v_b.prepare_dataset(s1));
+        t_a.join().unwrap().unwrap();
+        t_b.join().unwrap().unwrap();
+        assert!(matches!(verifier.dataset_seed(), Some(s) if s == s1 || s == s3));
+        assert_eq!(state.lock().unwrap().peak_datasets, 1);
+
+        // Failed dataset allocation leaves dataset_seed() == None (old dataset already freed)
+        // and light mode keeps working cleanly.
+        state.lock().unwrap().fail_next_dataset = true;
+        assert!(verifier.prepare_dataset(s2).is_err());
+        assert_eq!(verifier.dataset_seed(), None);
+        assert_eq!(state.lock().unwrap().live_datasets, 0);
+        assert_eq!(verifier.hash_header(s2, &mk_hdr(6)).unwrap()[0], s2[0] ^ 6);
+        assert_eq!(state.lock().unwrap().peak_datasets, 1);
     }
 }

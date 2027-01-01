@@ -1,3 +1,5 @@
+use std::sync::Arc;
+use std::thread;
 use std::time::Instant;
 
 use scruple::pow::SharedVerifier;
@@ -20,7 +22,7 @@ fn a_prepared_dataset_hashes_like_the_light_cache_and_other_seeds_stay_light() {
     let seed = [9u8; 32];
     let other = [7u8; 32];
     let light = SharedVerifier::new();
-    let full = SharedVerifier::new();
+    let full = Arc::new(SharedVerifier::new());
     assert_eq!(full.dataset_seed(), None);
 
     let started = Instant::now();
@@ -28,18 +30,37 @@ fn a_prepared_dataset_hashes_like_the_light_cache_and_other_seeds_stay_light() {
     println!("dataset built in {:?}", started.elapsed());
     assert_eq!(full.dataset_seed(), Some(seed));
 
-    for (name, verifier) in [("light", &light), ("full", &full)] {
+    for (name, verifier) in [("light", &light), ("full", full.as_ref())] {
         let started = Instant::now();
         for nonce in 0..64 {
             verifier.hash_header(seed, &header(nonce)).unwrap();
         }
         println!("{name}: {:?} per hash", started.elapsed() / 64);
     }
+    let expected: Arc<Vec<_>> = Arc::new(
+        (0..8)
+            .map(|nonce| light.hash_header(seed, &header(nonce)).unwrap())
+            .collect(),
+    );
+    let handles: Vec<_> = (0..4)
+        .map(|t| {
+            let full = Arc::clone(&full);
+            let expected = Arc::clone(&expected);
+            thread::spawn(move || {
+                for nonce in 0..8 {
+                    let idx = (nonce + t) % 8;
+                    assert_eq!(
+                        full.hash_header(seed, &header(idx as u64)).unwrap(),
+                        expected[idx]
+                    );
+                }
+            })
+        })
+        .collect();
+    for handle in handles {
+        handle.join().unwrap();
+    }
     for nonce in 0..8 {
-        assert_eq!(
-            full.hash_header(seed, &header(nonce)).unwrap(),
-            light.hash_header(seed, &header(nonce)).unwrap()
-        );
         assert_eq!(
             full.hash_header(other, &header(nonce)).unwrap(),
             light.hash_header(other, &header(nonce)).unwrap()
