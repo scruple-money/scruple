@@ -49,7 +49,7 @@ jobs:
             file
 
       - name: Cache Cargo registry for Ubuntu 22.04 build
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ${{ runner.temp }}/ubuntu2204-cargo/registry/index
@@ -843,7 +843,7 @@ jobs:
           subject-path: "release-files/SHA256SUMS.txt"
 
       - name: Create draft release
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           tag_name: ${{ github.event.inputs.tag || github.ref_name }}
           name: "Scruple ${{ github.event.inputs.tag || github.ref_name }}"
